@@ -1,0 +1,5 @@
+*.dylib
+*.o
+*.deb
+build/
+.DS_Store
