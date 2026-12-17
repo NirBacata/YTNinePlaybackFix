@@ -22,9 +22,14 @@ Maintained by [NirBacata](https://github.com/NirBacata).
   `visitorData` and retries the affected range so playback continues.
 - A strict bundle-id gate in the constructor plus a filter plist limit
   injection to YTNine only.
+- Idempotent swizzling: the direct `YTHTTPTask` hook and the `NSURLConnection`
+  delegate hook can no longer overwrite the saved original IMP with the hook
+  itself. This avoids the iOS 6.1.4 stack overflow when the same delegate class
+  is hooked more than once.
 
 ## Compatibility (verified)
 
+- iOS 6.1.4 — iPhone 5 / iPhone5,1 armv7s (idempotent hook fix, no delegate re-swizzle recursion)
 - iOS 7.1.2 — iPhone 4 (MPEG-TS local HLS path)
 - iOS 9.3.5 — iPad 2 (MPEG-TS local HLS path, 403/visitor renewal)
 - iOS 10.3.4 — iPhone 5c (HLS v7 byte-range local path)
@@ -43,7 +48,7 @@ Maintained by [NirBacata](https://github.com/NirBacata).
 ```
 
 Produces `build/YTNinePlaybackFix.dylib` (universal armv7+armv7s, signed
-with `ldid -S`) and `build/com.nir.ytnineplaybackfix_1.0.12_iphoneos-arm.deb`.
+with `ldid -S`) and `build/com.nir.ytnineplaybackfix_1.0.13_iphoneos-arm.deb`.
 
 ## Install
 

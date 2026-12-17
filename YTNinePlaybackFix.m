@@ -31,6 +31,9 @@ static NSString *const kYTNFixLogPath = @"/var/mobile/ytnine_fix.log";
 typedef void (^YTNRefreshCompletion)(BOOL success);
 
 static NSObject *YTNLock;
+static NSMutableSet *YTNHookedMethods;
+static dispatch_once_t YTNBundleGateOnce;
+static BOOL YTNBundleGateResult;
 static NSString *YTNLastVideoURL134 = nil;
 static NSString *YTNLastAudioURL140 = nil;
 static NSString *YTNLastVideoID = nil;
@@ -73,6 +76,8 @@ static void YTNReplaceConnectionDidFinishLoading(id delegate, SEL _cmd, id conne
 static void YTNReplaceConnectionDidFailWithError(id delegate, SEL _cmd, id connection, NSError *error);
 static void YTNHookYTHTTPTaskDirect(void);
 static void YTNInstallHooks(void);
+static NSString *YTNHookedMethodKey(Class cls, SEL sel, BOOL isClassMethod);
+static BOOL YTNSafeHookMethod(Class cls, SEL sel, BOOL isClassMethod, IMP newImp, void *oldImp);
 static BOOL YTNHookMethod(Class cls, SEL sel, IMP newImp, void *oldImp);
 static BOOL YTNHookClassMethod(Class cls, SEL sel, IMP newImp, void *oldImp);
 static id YTNBuildCompositionItem(void);
@@ -90,8 +95,11 @@ static id (*YTNOriginalInitWithRequestDelegate)(id, SEL, id, id);
 static id (*YTNOriginalInitWithRequestDelegateStart)(id, SEL, id, id, BOOL);
 
 static BOOL YTNIsYTNineProcess(void) {
-    NSString *bundleId = [[NSBundle mainBundle] bundleIdentifier];
-    return [bundleId isEqualToString:kYTNBundleIdentifier];
+    dispatch_once(&YTNBundleGateOnce, ^{
+      NSString *bundleId = [[NSBundle mainBundle] bundleIdentifier];
+      YTNBundleGateResult = [bundleId isEqualToString:kYTNBundleIdentifier];
+    });
+    return YTNBundleGateResult;
 }
 
 static BOOL YTNIsiOS10OrLater(void) {
@@ -1029,13 +1037,13 @@ static id YTNReplaceInitWithRequestDelegateHook(id self, SEL _cmd, id request, i
                 };
                 for (int i = 0; i < 3; i++) {
                     Method method = class_getInstanceMethod(delegateClass, methods[i].sel);
-                    if (method) {
-                        *(IMP *) methods[i].orig = method_getImplementation(method);
-                        method_setImplementation(method, methods[i].newImp);
-                        YTNFixLog(@"swizzled %s on delegate class %s", sel_getName(methods[i].sel), className);
-                    } else {
+                    if (!method) {
                         YTNFixLog(@"method %s not found on delegate class %s", sel_getName(methods[i].sel), className);
+                        continue;
                     }
+                    BOOL changed = YTNHookMethod(delegateClass, methods[i].sel, methods[i].newImp, methods[i].orig);
+                    YTNFixLog(@"%s %s on delegate class %s", changed ? "swizzled" : "already hooked",
+                              sel_getName(methods[i].sel), className);
                 }
                 YTNFixLog(@"installed delegate hooks for class %s", className);
             }
@@ -1071,13 +1079,13 @@ static id YTNReplaceInitWithRequestDelegateStartHook(id self, SEL _cmd, id reque
                 };
                 for (int i = 0; i < 3; i++) {
                     Method method = class_getInstanceMethod(delegateClass, methods[i].sel);
-                    if (method) {
-                        *(IMP *) methods[i].orig = method_getImplementation(method);
-                        method_setImplementation(method, methods[i].newImp);
-                        YTNFixLog(@"swizzled %s on delegate class %s", sel_getName(methods[i].sel), className);
-                    } else {
+                    if (!method) {
                         YTNFixLog(@"method %s not found on delegate class %s", sel_getName(methods[i].sel), className);
+                        continue;
                     }
+                    BOOL changed = YTNHookMethod(delegateClass, methods[i].sel, methods[i].newImp, methods[i].orig);
+                    YTNFixLog(@"%s %s on delegate class %s", changed ? "swizzled" : "already hooked",
+                              sel_getName(methods[i].sel), className);
                 }
                 YTNFixLog(@"installed delegate hooks for class %s", className);
             }
@@ -1162,20 +1170,36 @@ static void YTNHookYTHTTPTaskDirect(void) {
     }
 }
 
+static NSString *YTNHookedMethodKey(Class cls, SEL sel, BOOL isClassMethod) {
+    return [NSString stringWithFormat:@"%c%s|%s", isClassMethod ? '+' : '-', class_getName(cls), sel_getName(sel)];
+}
+
+static BOOL YTNSafeHookMethod(Class cls, SEL sel, BOOL isClassMethod, IMP newImp, void *oldImp) {
+    if (!cls || !sel || !newImp) return NO;
+    NSString *key = YTNHookedMethodKey(cls, sel, isClassMethod);
+    @synchronized(YTNLock) {
+        if (!YTNHookedMethods) YTNHookedMethods = [[NSMutableSet alloc] init];
+        if ([YTNHookedMethods containsObject:key]) return NO;
+        Method method = isClassMethod ? class_getClassMethod(cls, sel) : class_getInstanceMethod(cls, sel);
+        if (!method) return NO;
+        IMP current = method_getImplementation(method);
+        if (current == newImp) {
+            [YTNHookedMethods addObject:key];
+            return NO;
+        }
+        if (oldImp) *(IMP *) oldImp = current;
+        method_setImplementation(method, newImp);
+        [YTNHookedMethods addObject:key];
+        return YES;
+    }
+}
+
 static BOOL YTNHookMethod(Class cls, SEL sel, IMP newImp, void *oldImp) {
-    Method method = class_getInstanceMethod(cls, sel);
-    if (!method) return NO;
-    *(IMP *) oldImp = method_getImplementation(method);
-    method_setImplementation(method, newImp);
-    return YES;
+    return YTNSafeHookMethod(cls, sel, NO, newImp, oldImp);
 }
 
 static BOOL YTNHookClassMethod(Class cls, SEL sel, IMP newImp, void *oldImp) {
-    Method method = class_getClassMethod(cls, sel);
-    if (!method) return NO;
-    *(IMP *) oldImp = method_getImplementation(method);
-    method_setImplementation(method, newImp);
-    return YES;
+    return YTNSafeHookMethod(cls, sel, YES, newImp, oldImp);
 }
 
 static NSURL *YTNMaybeSwapGoogleVideoURL(NSURL *url, NSString *source) {
@@ -3583,9 +3607,10 @@ static void YTNInstallHooks(void) {
 
     YTNHookYTHTTPTaskDirect();
 
-    YTNFixLog(@"YTNinePlaybackFix 1.0.12 loaded (strict bundle gate + original-audio acont scoring + hybrid iOS10 "
+    YTNFixLog(@"YTNinePlaybackFix 1.0.13 loaded (strict bundle gate + original-audio acont scoring + hybrid iOS10 "
               @"byte-range HLS, MPEG-TS fallback <iOS10) (per-video cache isolation + original-audio selection) "
-              @"(adaptive unlock + local HLS MPEG-TS server with AUD NALs via VISIONOS urls, loader hardening)");
+              @"(adaptive unlock + local HLS MPEG-TS server with AUD NALs via VISIONOS urls, loader hardening) "
+              @"(idempotent swizzles: safe against iOS 6 delegate re-hooking)");
     @try {
         [[NSUserDefaults standardUserDefaults] setBool:YES forKey:@"YTNineAllowAdaptiveQuality"];
         [[NSUserDefaults standardUserDefaults] synchronize];
