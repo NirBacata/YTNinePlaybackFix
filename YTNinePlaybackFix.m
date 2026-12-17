@@ -39,6 +39,7 @@ static NSString *YTNSelfFetchInFlight = nil;
 static NSString *YTNVisitor;
 static NSMutableArray *YTNRefreshWaiters;
 static BOOL YTNRefreshInFlight;
+static NSInteger YTNHTTPPort = 0;
 static NSString *const kYTNFixLogKey = @"YTNFixLogKey";
 
 static BOOL YTNIsYTNineProcess(void);
@@ -55,20 +56,21 @@ static void YTNFetchVisitor(void);
 static BOOL YTNHasProgressive18(NSData *responseData);
 static NSString *YTNActiveVideoID(void);
 static void YTNMarkActiveVideo(NSString *videoId);
-static void YTNInspectPlayerResponse(NSURLResponse *response, NSData *data);
+static void YTNInspectPlayerResponse(id response, NSData *data);
+static BOOL YTNLocalHLSEnsureServer(void);
 static void YTNReplaceSetBody(id self, SEL _cmd, NSData *body);
-static void YTNReplaceSendAsync(id self, SEL _cmd, NSURLRequest *request, NSOperationQueue *queue,
-                                void (^handler)(NSURLResponse *, NSData *, NSError *));
-static NSData *YTNReplaceSendSync(id self, SEL _cmd, NSURLRequest *request, NSURLResponse **responsePtr,
+static void YTNReplaceSendAsync(id self, SEL _cmd, id request, NSOperationQueue *queue,
+                                void (^handler)(id, NSData *, NSError *));
+static NSData *YTNReplaceSendSync(id self, SEL _cmd, id request, id *responsePtr,
                                   NSError **errorPtr);
-static id YTNReplaceDataTaskCompletion(id self, SEL _cmd, NSURLRequest *request,
+static id YTNReplaceDataTaskCompletion(id self, SEL _cmd, id request,
                                        void (^handler)(NSData *, NSURLResponse *, NSError *));
-static id YTNReplaceInitWithRequestDelegateHook(id self, SEL _cmd, NSURLRequest *request, id delegate);
-static id YTNReplaceInitWithRequestDelegateStartHook(id self, SEL _cmd, NSURLRequest *request, id delegate,
+static id YTNReplaceInitWithRequestDelegateHook(id self, SEL _cmd, id request, id delegate);
+static id YTNReplaceInitWithRequestDelegateStartHook(id self, SEL _cmd, id request, id delegate,
                                                      BOOL startImmediately);
-static void YTNReplaceConnectionDidReceiveData(id delegate, SEL _cmd, NSURLConnection *connection, NSData *data);
-static void YTNReplaceConnectionDidFinishLoading(id delegate, SEL _cmd, NSURLConnection *connection);
-static void YTNReplaceConnectionDidFailWithError(id delegate, SEL _cmd, NSURLConnection *connection, NSError *error);
+static void YTNReplaceConnectionDidReceiveData(id delegate, SEL _cmd, id connection, NSData *data);
+static void YTNReplaceConnectionDidFinishLoading(id delegate, SEL _cmd, id connection);
+static void YTNReplaceConnectionDidFailWithError(id delegate, SEL _cmd, id connection, NSError *error);
 static void YTNHookYTHTTPTaskDirect(void);
 static void YTNInstallHooks(void);
 static BOOL YTNHookMethod(Class cls, SEL sel, IMP newImp, void *oldImp);
@@ -81,11 +83,11 @@ static IMP YTNOriginalSetBody;
 static IMP YTNOriginalSendAsync;
 static IMP YTNOriginalSendSync;
 static IMP YTNOriginalDataTaskCompletion;
-static void (*YTNOriginalYTHTTPTaskConnectionDidReceiveData)(id, SEL, NSURLConnection *, NSData *);
-static void (*YTNOriginalYTHTTPTaskConnectionDidFinishLoading)(id, SEL, NSURLConnection *);
-static void (*YTNOriginalConnectionDidFailWithError)(id, SEL, NSURLConnection *, NSError *);
-static id (*YTNOriginalInitWithRequestDelegate)(id, SEL, NSURLRequest *, id);
-static id (*YTNOriginalInitWithRequestDelegateStart)(id, SEL, NSURLRequest *, id, BOOL);
+static void (*YTNOriginalYTHTTPTaskConnectionDidReceiveData)(id, SEL, id, NSData *);
+static void (*YTNOriginalYTHTTPTaskConnectionDidFinishLoading)(id, SEL, id);
+static void (*YTNOriginalConnectionDidFailWithError)(id, SEL, id, NSError *);
+static id (*YTNOriginalInitWithRequestDelegate)(id, SEL, id, id);
+static id (*YTNOriginalInitWithRequestDelegateStart)(id, SEL, id, id, BOOL);
 
 static BOOL YTNIsYTNineProcess(void) {
     NSString *bundleId = [[NSBundle mainBundle] bundleIdentifier];
@@ -135,7 +137,8 @@ static NSString *YTNCurrentVisitor(void) {
         NSUserDefaults *defaults = [NSUserDefaults standardUserDefaults];
         NSString *stored = [defaults stringForKey:kYTNVisitorKey];
         if (YTNValidVisitor(stored)) {
-            YTNVisitor = stored;
+            [YTNVisitor release];
+            YTNVisitor = [stored copy];
             return YTNVisitor;
         }
         if (stored && [stored length] > 0 && [stored length] < 100) {
@@ -150,15 +153,18 @@ static NSString *YTNCurrentVisitor(void) {
 static BOOL YTNStoreVisitor(NSString *visitor) {
     if (!YTNValidVisitor(visitor)) return NO;
     @synchronized(YTNLock) {
-        YTNVisitor = visitor;
+        NSString *copy = [visitor copy];
+        [YTNVisitor release];
+        YTNVisitor = copy;
         NSUserDefaults *defaults = [NSUserDefaults standardUserDefaults];
-        [defaults setObject:visitor forKey:kYTNVisitorKey];
+        [defaults setObject:copy forKey:kYTNVisitorKey];
         return [defaults synchronize];
     }
 }
 
 static void YTNInvalidateVisitor(void) {
     @synchronized(YTNLock) {
+        [YTNVisitor release];
         YTNVisitor = nil;
     }
     NSUserDefaults *defaults = [NSUserDefaults standardUserDefaults];
@@ -234,7 +240,7 @@ static void YTNRequestRefresh(BOOL force, YTNRefreshCompletion completion) {
     }
 }
 
-static void YTNFetchVisitor(void) {
+static BOOL YTNFetchVisitorNow(void) {
     @autoreleasepool {
         NSDictionary *client =
             [NSDictionary dictionaryWithObjectsAndKeys:@"ANDROID", @"clientName", kYTNAndroidVersion, @"clientVersion",
@@ -245,10 +251,10 @@ static void YTNFetchVisitor(void) {
                                                                                                forKey:@"client"]
                                                             forKey:@"context"];
         NSData *body = [NSJSONSerialization dataWithJSONObject:payload options:0 error:(NSError **) 0];
-        NSMutableURLRequest *request = [NSMutableURLRequest
+        id request = [NSClassFromString(@"NSMutableURLRequest")
              requestWithURL:[NSURL URLWithString:@"https://www.youtube.com/youtubei/v1/visitor_id?prettyPrint=false"]
                 cachePolicy:NSURLRequestReloadIgnoringLocalCacheData
-            timeoutInterval:6.0];
+            timeoutInterval:8.0];
         [request setHTTPMethod:@"POST"];
         [request setHTTPBody:body];
         [request setValue:@"application/json" forHTTPHeaderField:@"Content-Type"];
@@ -256,40 +262,78 @@ static void YTNFetchVisitor(void) {
         [request setValue:@"3" forHTTPHeaderField:@"X-YouTube-Client-Name"];
         [request setValue:kYTNAndroidVersion forHTTPHeaderField:@"X-YouTube-Client-Version"];
         [request setValue:@"2" forHTTPHeaderField:@"X-Goog-Api-Format-Version"];
-
-        [NSURLConnection
-            sendAsynchronousRequest:request
-                              queue:[[NSOperationQueue alloc] init]
-                  completionHandler:^(NSURLResponse *response, NSData *data, id errorObj) {
-                    NSInteger status = 0;
-                    if ([response respondsToSelector:@selector(statusCode)]) {
-                        status = [(NSHTTPURLResponse *) response statusCode];
-                    }
-                    NSError *error = (NSError *) errorObj;
-                    YTNFixLog(@"visitor refresh response: status=%ld data_len=%lu error=%@", (long) status,
-                              (unsigned long) [data length], error);
-                    if (!error && status == 200 && [data length] > 0 && [data length] <= 1024 * 1024) {
-                        id json = [NSJSONSerialization JSONObjectWithData:data options:0 error:(NSError **) 0];
-                        if (!json) {
-                            YTNFixLog(@"visitor refresh: JSON parse failed");
-                        } else {
-                            NSString *visitor = YTNVisitorInJSONObject(json, 0);
-                            if (visitor) {
-                                YTNFixLog(@"visitor refresh: got visitor len=%lu", (unsigned long) [visitor length]);
-                            } else {
-                                YTNFixLog(@"visitor refresh: no visitor in response");
-                            }
-                            if (YTNValidVisitor(visitor) && [visitor length] >= 100 && YTNStoreVisitor(visitor)) {
-                                YTNFixLog(@"refreshed ANDROID visitor (%lu chars)", (unsigned long) [visitor length]);
-                                YTNFinishRefresh(YES);
-                                return;
-                            }
-                        }
-                    }
-                    YTNFixLog(@"ANDROID visitorData refresh failed (status=%ld)", (long) status);
-                    YTNFinishRefresh(NO);
-                  }];
+        id response = nil;
+        NSError *error = nil;
+        NSData *data = ((id (*)(id,SEL,id,id*,id*))objc_msgSend)(NSClassFromString(@"NSURLConnection"), @selector(sendSynchronousRequest:returningResponse:error:), request, &response, &error);
+        NSInteger status = 0;
+        if ([response respondsToSelector:@selector(statusCode)]) {
+            status = [(id)response statusCode];
+        }
+        YTNFixLog(@"visitor refresh response: status=%ld data_len=%lu error_code=%ld", (long) status,
+                  (unsigned long) [data length], error ? (long) [error code] : 0L);
+        if (!error && status == 200 && [data length] > 0 && [data length] <= 1024 * 1024) {
+            id json = [NSJSONSerialization JSONObjectWithData:data options:0 error:(NSError **) 0];
+            if (json) {
+                NSString *visitor = YTNVisitorInJSONObject(json, 0);
+                if (YTNValidVisitor(visitor) && [visitor length] >= 100 && YTNStoreVisitor(visitor)) {
+                    YTNFixLog(@"refreshed ANDROID visitor (%lu chars)", (unsigned long) [visitor length]);
+                    return YES;
+                }
+                YTNFixLog(@"visitor refresh: no valid visitor in response");
+            } else {
+                YTNFixLog(@"visitor refresh: JSON parse failed");
+            }
+        }
+        YTNFixLog(@"ANDROID visitorData refresh failed (status=%ld)", (long) status);
     }
+    return NO;
+}
+
+static void YTNFetchVisitor(void) {
+    BOOL success = YTNFetchVisitorNow();
+    YTNFinishRefresh(success);
+}
+
+static BOOL YTNVisitor403RefreshInFlight = NO;
+static BOOL YTNVisitor403RefreshResult = NO;
+
+static BOOL YTNRenewVisitorForGoogleVideo403(NSString *srcURL) {
+    if (!srcURL || ([srcURL rangeOfString:@"googlevideo.com"].location == NSNotFound &&
+                    [srcURL rangeOfString:@"videoplayback"].location == NSNotFound))
+        return NO;
+    BOOL owner = NO;
+    BOOL waited = NO;
+    NSDate *deadline = [NSDate dateWithTimeIntervalSinceNow:15];
+    for (;;) {
+        @synchronized(YTNLock) {
+            if (!YTNVisitor403RefreshInFlight) {
+                if (waited) return YTNVisitor403RefreshResult;
+                YTNVisitor403RefreshInFlight = YES;
+                YTNVisitor403RefreshResult = NO;
+                owner = YES;
+            }
+        }
+        if (owner) break;
+        waited = YES;
+        if ([[NSDate date] compare:deadline] != NSOrderedAscending) return NO;
+        [NSThread sleepForTimeInterval:0.1];
+    }
+    @synchronized(YTNLock) {
+        [YTNLastVideoURL134 release];
+        YTNLastVideoURL134 = nil;
+        [YTNLastAudioURL140 release];
+        YTNLastAudioURL140 = nil;
+        YTNCacheIsProvisional = NO;
+    }
+    YTNInvalidateVisitor();
+    YTNFixLog(@"googlevideo 403: cleared stream URLs and visitor; requesting ANDROID visitor");
+    BOOL success = YTNFetchVisitorNow();
+    @synchronized(YTNLock) {
+        YTNVisitor403RefreshResult = success;
+        YTNVisitor403RefreshInFlight = NO;
+    }
+    YTNFixLog(@"googlevideo 403 visitor renewal %@", success ? @"succeeded" : @"failed");
+    return success;
 }
 
 static BOOL YTNHasProgressive18(NSData *responseData) {
@@ -317,14 +361,14 @@ static BOOL YTNHasProgressive18(NSData *responseData) {
     return NO;
 }
 
-static void YTNInspectPlayerResponse(NSURLResponse *response, NSData *data) {
+static void YTNInspectPlayerResponse(id response, NSData *data) {
     YTNFixLog(@"YTNInspectPlayerResponse called: response=%p data=%p", response, data);
     @try {
         if (![response respondsToSelector:@selector(statusCode)]) {
             YTNFixLog(@"response does not respond to statusCode");
             return;
         }
-        NSHTTPURLResponse *http = (NSHTTPURLResponse *) response;
+        id http = response;
         long statusCode = [http statusCode];
         YTNFixLog(@"player response status %ld", (long) [http statusCode]);
         if (statusCode != 200) {
@@ -461,18 +505,18 @@ static void YTNWriteHLSForVideo(NSString *videoId, NSString *url134, NSString *u
         if (YTNIsiOS10OrLater()) {
 
             NSString *audioBR = [NSString
-                stringWithFormat:@"#EXTM3U\n#EXT-X-VERSION:3\n#EXT-X-TARGETDURATION:36000\n#EXT-X-MEDIA-SEQUENCE:0\n#"
+                stringWithFormat:@"#EXTM3U\n#EXT-X-VERSION:7\n#EXT-X-TARGETDURATION:36000\n#EXT-X-MEDIA-SEQUENCE:0\n#"
                                  @"EXT-X-PLAYLIST-TYPE:VOD\n#EXT-X-MAP:URI=\"%@\",BYTERANGE=\"0@0\"\n#EXTINF:36000.0,"
                                  @"\n#EXT-X-BYTERANGE:3600000000@0\n%@\n#EXT-X-ENDLIST\n",
                                  [url140 stringByAddingPercentEscapesUsingEncoding:NSUTF8StringEncoding], url140];
             NSString *videoBR = [NSString
-                stringWithFormat:@"#EXTM3U\n#EXT-X-VERSION:3\n#EXT-X-TARGETDURATION:36000\n#EXT-X-MEDIA-SEQUENCE:0\n#"
+                stringWithFormat:@"#EXTM3U\n#EXT-X-VERSION:7\n#EXT-X-TARGETDURATION:36000\n#EXT-X-MEDIA-SEQUENCE:0\n#"
                                  @"EXT-X-PLAYLIST-TYPE:VOD\n#EXT-X-MAP:URI=\"%@\",BYTERANGE=\"0@0\"\n#EXTINF:36000.0,"
                                  @"\n#EXT-X-BYTERANGE:3600000000@0\n%@\n#EXT-X-ENDLIST\n",
                                  [url134 stringByAddingPercentEscapesUsingEncoding:NSUTF8StringEncoding], url134];
 
             NSString *masterBR =
-                [NSString stringWithFormat:@"#EXTM3U\n#EXT-X-VERSION:3\n#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID=\"a\",NAME="
+                [NSString stringWithFormat:@"#EXTM3U\n#EXT-X-VERSION:7\n#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID=\"a\",NAME="
                                            @"\"Original\",DEFAULT=YES,AUTOSELECT=YES,URI=\"%@\"\n#EXT-X-STREAM-INF:"
                                            @"BANDWIDTH=800000,CODECS=\"avc1.4d401e,mp4a.40.2\",AUDIO=\"a\"\n%@\n",
                                            audioURL, videoURL];
@@ -483,15 +527,15 @@ static void YTNWriteHLSForVideo(NSString *videoId, NSString *url134, NSString *u
         } else {
 
             NSString *audio = [NSString
-                stringWithFormat:@"#EXTM3U\n#EXT-X-VERSION:3\n#EXT-X-TARGETDURATION:36000\n#EXT-X-MEDIA-SEQUENCE:0\n#"
+                stringWithFormat:@"#EXTM3U\n#EXT-X-VERSION:7\n#EXT-X-TARGETDURATION:36000\n#EXT-X-MEDIA-SEQUENCE:0\n#"
                                  @"EXT-X-PLAYLIST-TYPE:VOD\n#EXTINF:36000.0,\n%@\n#EXT-X-ENDLIST\n",
                                  url140];
             NSString *video = [NSString
-                stringWithFormat:@"#EXTM3U\n#EXT-X-VERSION:3\n#EXT-X-TARGETDURATION:36000\n#EXT-X-MEDIA-SEQUENCE:0\n#"
+                stringWithFormat:@"#EXTM3U\n#EXT-X-VERSION:7\n#EXT-X-TARGETDURATION:36000\n#EXT-X-MEDIA-SEQUENCE:0\n#"
                                  @"EXT-X-PLAYLIST-TYPE:VOD\n#EXTINF:36000.0,\n%@\n#EXT-X-ENDLIST\n",
                                  url134];
             NSString *master =
-                [NSString stringWithFormat:@"#EXTM3U\n#EXT-X-VERSION:3\n#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID=\"a\",NAME="
+                [NSString stringWithFormat:@"#EXTM3U\n#EXT-X-VERSION:7\n#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID=\"a\",NAME="
                                            @"\"audio\",DEFAULT=YES,AUTOSELECT=YES,URI=\"%@\"\n#EXT-X-STREAM-INF:"
                                            @"BANDWIDTH=800000,CODECS=\"avc1.4d401e,mp4a.40.2\",AUDIO=\"a\"\n%@\n",
                                            audioURL, videoURL];
@@ -629,8 +673,7 @@ static NSArray *YTNSelfFetchOnce(NSString *videoId, NSString *visitor, BOOL useV
         }
         NSData *payload = [NSJSONSerialization dataWithJSONObject:body options:0 error:nil];
         if (!payload) return nil;
-        NSMutableURLRequest *req = [NSMutableURLRequest
-            requestWithURL:[NSURL URLWithString:@"https://www.youtube.com/youtubei/v1/player?prettyPrint=false"]];
+        id req = ((id (*)(id,SEL,id,NSUInteger,double))objc_msgSend)(NSClassFromString(@"NSMutableURLRequest"), @selector(requestWithURL:cachePolicy:timeoutInterval:), [NSURL URLWithString:@"https://www.youtube.com/youtubei/v1/player?prettyPrint=false"], (NSUInteger)NSURLRequestReloadIgnoringLocalCacheData, 20.0);
         [req setHTTPMethod:@"POST"];
         [req setValue:@"application/json" forHTTPHeaderField:@"Content-Type"];
         [req setValue:(useVisionOS ? kYTNVisionOSUserAgent : kYTNAndroidUserAgent) forHTTPHeaderField:@"User-Agent"];
@@ -639,10 +682,9 @@ static NSArray *YTNSelfFetchOnce(NSString *videoId, NSString *visitor, BOOL useV
         [req setValue:@"2" forHTTPHeaderField:@"X-Goog-Api-Format-Version"];
         [req setValue:visitor forHTTPHeaderField:@"X-Goog-Visitor-Id"];
         [req setHTTPBody:payload];
-        [req setTimeoutInterval:20];
-        NSURLResponse *resp = nil;
+        id resp = nil;
         NSError *err = nil;
-        NSData *data = [NSURLConnection sendSynchronousRequest:req returningResponse:&resp error:&err];
+        NSData *data = [NSClassFromString(@"NSURLConnection") sendSynchronousRequest:req returningResponse:&resp error:&err];
         if (err || !data) {
             YTNFixLog(@"self-fetch (%@) error code=%ld", useVisionOS ? @"VISIONOS" : @"ANDROID",
                       err ? (long) [err code] : -1);
@@ -663,52 +705,68 @@ static NSArray *YTNSelfFetchOnce(NSString *videoId, NSString *visitor, BOOL useV
 static void YTNFetchAdaptiveAndInject(NSString *videoId) {
     if (!videoId || [videoId length] == 0) return;
     @autoreleasepool {
-        @synchronized(YTNLock) {
-            if (YTNSelfFetchInFlight && [YTNSelfFetchInFlight isEqualToString:videoId]) {
-                YTNFixLog(@"self-fetch dedupe skip %@", videoId);
+        BOOL shouldFetch = NO;
+        NSDate *waitDeadline = [NSDate dateWithTimeIntervalSinceNow:12];
+        for (;;) {
+            @synchronized(YTNLock) {
+                if (YTNSelfFetchInFlight && [YTNSelfFetchInFlight isEqualToString:videoId]) {
+                    shouldFetch = NO;
+                } else {
+                    [YTNSelfFetchInFlight release];
+                    YTNSelfFetchInFlight = [videoId copy];
+                    shouldFetch = YES;
+                }
+            }
+            if (shouldFetch) break;
+            if ([[NSDate date] compare:waitDeadline] != NSOrderedAscending) {
+                YTNFixLog(@"self-fetch wait timeout %@", videoId);
                 return;
             }
-            [YTNSelfFetchInFlight release];
-            YTNSelfFetchInFlight = [videoId copy];
+            [NSThread sleepForTimeInterval:0.2];
+            @synchronized(YTNLock) {
+                if (!YTNSelfFetchInFlight || ![YTNSelfFetchInFlight isEqualToString:videoId]) {
+                    YTNFixLog(@"self-fetch wait done %@", videoId);
+                    return;
+                }
+            }
         }
         @try {
             NSString *visitor = YTNCurrentVisitor();
             if (!visitor) {
                 YTNFixLog(@"self-fetch: no visitor");
-                @synchronized(YTNLock) {
-                    [YTNSelfFetchInFlight release];
-                    YTNSelfFetchInFlight = nil;
+            } else {
+                NSArray *urls = YTNSelfFetchOnce(videoId, visitor, YES);
+                if (!urls) {
+                    YTNFixLog(@"self-fetch VISIONOS failed, falling back to ANDROID");
+                    urls = YTNSelfFetchOnce(videoId, visitor, NO);
                 }
-                return;
-            }
-            NSArray *urls = YTNSelfFetchOnce(videoId, visitor, YES);
-            if (!urls) {
-                YTNFixLog(@"self-fetch VISIONOS failed, falling back to ANDROID");
-                urls = YTNSelfFetchOnce(videoId, visitor, NO);
-            }
-            if (urls) {
-                NSString *u134 = [urls objectAtIndex:0];
-                NSString *u140 = [urls objectAtIndex:1];
-                NSString *activeNow = YTNActiveVideoID();
-                if (activeNow && ![activeNow isEqualToString:videoId]) {
-                    YTNFixLog(@"self-fetch discard stale result for %@ (active=%@)", videoId, activeNow);
-                } else {
-                    @synchronized(YTNLock) {
-                        [YTNLastVideoURL134 release];
-                        YTNLastVideoURL134 = [u134 copy];
-                        [YTNLastAudioURL140 release];
-                        YTNLastAudioURL140 = [u140 copy];
-                        YTNCacheIsProvisional = NO;
-                        if (!YTNLastVideoID) YTNLastVideoID = [videoId copy];
+                if (urls) {
+                    NSString *u134 = [urls objectAtIndex:0];
+                    NSString *u140 = [urls objectAtIndex:1];
+                    NSString *activeNow = YTNActiveVideoID();
+                    if (activeNow && ![activeNow isEqualToString:videoId]) {
+                        YTNFixLog(@"self-fetch discard stale result for %@ (active=%@)", videoId, activeNow);
+                    } else {
+                        @synchronized(YTNLock) {
+                            [YTNLastVideoURL134 release];
+                            YTNLastVideoURL134 = [u134 copy];
+                            [YTNLastAudioURL140 release];
+                            YTNLastAudioURL140 = [u140 copy];
+                            YTNCacheIsProvisional = NO;
+                            if (!YTNLastVideoID) YTNLastVideoID = [videoId copy];
+                        }
+                        YTNWriteHLSForVideo(videoId, u134, u140);
                     }
-                    YTNWriteHLSForVideo(videoId, u134, u140);
                 }
             }
         } @catch (NSException *e) {
             YTNFixLog(@"self-fetch exception: %@", e);
-        } @synchronized(YTNLock) {
-            [YTNSelfFetchInFlight release];
-            YTNSelfFetchInFlight = nil;
+        }
+        @synchronized(YTNLock) {
+            if (YTNSelfFetchInFlight && [YTNSelfFetchInFlight isEqualToString:videoId]) {
+                [YTNSelfFetchInFlight release];
+                YTNSelfFetchInFlight = nil;
+            }
         }
     }
 }
@@ -721,7 +779,7 @@ static void YTNReplaceSetBody(id self, SEL _cmd, NSData *body) {
     {
         NSDictionary *hdrs = nil;
         @try {
-            hdrs = [(NSMutableURLRequest *) self allHTTPHeaderFields];
+            hdrs = [(id) self allHTTPHeaderFields];
         } @catch (NSException *e) {
             hdrs = nil;
         }
@@ -795,9 +853,7 @@ static void YTNReplaceSetBody(id self, SEL _cmd, NSData *body) {
             [self setValue:kYTNAndroidVersion forHTTPHeaderField:@"X-YouTube-Client-Version"];
             [self setValue:@"2" forHTTPHeaderField:@"X-Goog-Api-Format-Version"];
             [self setValue:visitor forHTTPHeaderField:@"X-Goog-Visitor-Id"];
-            NSDictionary *headers = [self allHTTPHeaderFields];
-            YTNFixLog(@"setHTTPBody: visitor_len=%lu videoId=%@ (ANDROID normalized) headers=%@",
-                      (unsigned long) [visitor length], videoId, headers);
+            YTNFixLog(@"setHTTPBody: visitor present videoId=%@ (ANDROID normalized)", videoId);
             return;
         }
     }
@@ -828,16 +884,18 @@ static long long YTNLocalFakeContentLength(void) {
     if (n <= 0) n = YTNParseLongParam(u140, @"clen=");
     return n;
 }
-static NSHTTPURLResponse *YTNFakeLocalResponse(NSURL *url, long long len) {
+static id YTNFakeLocalResponse(NSURL *url, long long len) {
     NSDictionary *h =
         [NSDictionary dictionaryWithObjectsAndKeys:[NSString stringWithFormat:@"%lld", len], @"Content-Length",
                                                    @"video/mp4", @"Content-Type", @"bytes", @"Accept-Ranges", nil];
-    return [[[NSHTTPURLResponse alloc] initWithURL:url statusCode:200 HTTPVersion:@"HTTP/1.1"
+    Class cls = NSClassFromString(@"NSHTTPURLResponse");
+    if (!cls) return nil;
+    return [[[cls alloc] initWithURL:url statusCode:200 HTTPVersion:@"HTTP/1.1"
                                       headerFields:h] autorelease];
 }
 
-static void YTNReplaceSendAsync(id self, SEL _cmd, NSURLRequest *request, NSOperationQueue *queue,
-                                void (^handler)(NSURLResponse *, NSData *, NSError *)) {
+static void YTNReplaceSendAsync(id self, SEL _cmd, id request, NSOperationQueue *queue,
+                                void (^handler)(id, NSData *, NSError *)) {
     @try {
         if (handler && YTNIsYTNineProcess()) {
             NSString *u = [[request URL] absoluteString];
@@ -864,8 +922,8 @@ static void YTNReplaceSendAsync(id self, SEL _cmd, NSURLRequest *request, NSOper
         NSString *url = [[request URL] absoluteString];
         if (url && [url rangeOfString:@"/youtubei/v1/player"].location != NSNotFound) {
             NSDictionary *headers = [request allHTTPHeaderFields];
-            YTNFixLog(@"sendAsync OUTGOING: URL=%@ headers=%@", url, headers);
-            wrapped = ^(NSURLResponse *response, NSData *data, NSError *error) {
+            YTNFixLog(@"sendAsync OUTGOING: URL=%@", url);
+            wrapped = ^(id response, NSData *data, NSError *error) {
               YTNFixLog(@"sendAsync completion: response=%p data_len=%lu error=%@", response,
                         data ? (unsigned long) [data length] : 0, error);
               YTNInspectPlayerResponse(response, data);
@@ -874,12 +932,12 @@ static void YTNReplaceSendAsync(id self, SEL _cmd, NSURLRequest *request, NSOper
             };
         }
     }
-    ((void (*)(id, SEL, NSURLRequest *, NSOperationQueue *,
+    ((void (*)(id, SEL, id, NSOperationQueue *,
                void (^)(NSURLResponse *, NSData *, NSError *))) YTNOriginalSendAsync)(self, _cmd, request, queue,
                                                                                       wrapped ? wrapped : handler);
 }
 
-static NSData *YTNReplaceSendSync(id self, SEL _cmd, NSURLRequest *request, NSURLResponse **responsePtr,
+static NSData *YTNReplaceSendSync(id self, SEL _cmd, id request, id *responsePtr,
                                   NSError **errorPtr) {
     NSString *url = [[request URL] absoluteString];
     @try {
@@ -896,15 +954,15 @@ static NSData *YTNReplaceSendSync(id self, SEL _cmd, NSURLRequest *request, NSUR
     }
     if ([url rangeOfString:@"/youtubei/v1/player"].location != NSNotFound) {
         NSDictionary *headers = [request allHTTPHeaderFields];
-        YTNFixLog(@"sendSync OUTGOING: URL=%@ headers=%@", url, headers);
+        YTNFixLog(@"sendSync OUTGOING: URL=%@", url);
     }
-    NSData *data = ((NSData * (*)(id, SEL, NSURLRequest *, NSURLResponse **, NSError **) )
+    NSData *data = ((NSData * (*)(id, SEL, id, id *, NSError **) )
                         YTNOriginalSendSync)(self, _cmd, request, responsePtr, errorPtr);
     @try {
         if (YTNIsYTNineProcess() && data) {
             NSString *url = [[request URL] absoluteString];
             if ([url rangeOfString:@"/youtubei/v1/player"].location != NSNotFound) {
-                NSURLResponse *resp = responsePtr ? *responsePtr : nil;
+                id resp = responsePtr ? *responsePtr : nil;
                 YTNFixLog(@"sendSync completion: response=%p data_len=%lu", resp, (unsigned long) [data length]);
                 YTNInspectPlayerResponse(resp, data);
                 NSData *injected = YTNMaybeInjectLocalHLS(data);
@@ -916,15 +974,15 @@ static NSData *YTNReplaceSendSync(id self, SEL _cmd, NSURLRequest *request, NSUR
     return data;
 }
 
-static id YTNReplaceDataTaskCompletion(id self, SEL _cmd, NSURLRequest *request,
+static id YTNReplaceDataTaskCompletion(id self, SEL _cmd, id request,
                                        void (^handler)(NSData *, NSURLResponse *, NSError *)) {
     void (^wrapped)(NSData *, NSURLResponse *, NSError *) = nil;
     if (handler && YTNIsYTNineProcess()) {
         NSString *url = [[request URL] absoluteString];
         if ([url rangeOfString:@"/youtubei/v1/player"].location != NSNotFound) {
             NSDictionary *headers = [request allHTTPHeaderFields];
-            YTNFixLog(@"dataTask OUTGOING: URL=%@ headers=%@", url, headers);
-            wrapped = ^(NSData *data, NSURLResponse *response, NSError *error) {
+            YTNFixLog(@"dataTask OUTGOING: URL=%@", url);
+            wrapped = ^(NSData *data, id response, NSError *error) {
               YTNFixLog(@"dataTask completion: response=%p data_len=%lu error=%@", response,
                         data ? (unsigned long) [data length] : 0, error);
               YTNInspectPlayerResponse(response, data);
@@ -934,7 +992,7 @@ static id YTNReplaceDataTaskCompletion(id self, SEL _cmd, NSURLRequest *request,
         } else if (YTNIsLocalFakeURLString(url)) {
             long long len = YTNLocalFakeContentLength();
             if (len > 0) {
-                wrapped = ^(NSData *data, NSURLResponse *response, NSError *error) {
+                wrapped = ^(NSData *data, id response, NSError *error) {
                   (void) data; (void) response; (void) error;
                   YTNFixLog(@"fake local probe session len=%lld", len);
                   handler([NSData data], YTNFakeLocalResponse([NSURL URLWithString:url], len), nil);
@@ -942,13 +1000,13 @@ static id YTNReplaceDataTaskCompletion(id self, SEL _cmd, NSURLRequest *request,
             }
         }
     }
-    return ((id (*)(id, SEL, NSURLRequest *, void (^)(NSData *, NSURLResponse *, NSError *)))
+    return ((id (*)(id, SEL, id, void (^)(NSData *, id, NSError *)))
                 YTNOriginalDataTaskCompletion)(self, _cmd, request, wrapped ? wrapped : handler);
 }
 
-static id YTNReplaceInitWithRequestDelegateHook(id self, SEL _cmd, NSURLRequest *request, id delegate) {
+static id YTNReplaceInitWithRequestDelegateHook(id self, SEL _cmd, id request, id delegate) {
     id result =
-        ((id (*)(id, SEL, NSURLRequest *, id)) YTNOriginalInitWithRequestDelegate)(self, _cmd, request, delegate);
+        ((id (*)(id, SEL, id, id)) YTNOriginalInitWithRequestDelegate)(self, _cmd, request, delegate);
     if (result && delegate && YTNIsYTNineProcess()) {
         Class delegateClass = object_getClass(delegate);
         if (delegateClass) {
@@ -986,9 +1044,9 @@ static id YTNReplaceInitWithRequestDelegateHook(id self, SEL _cmd, NSURLRequest 
     return result;
 }
 
-static id YTNReplaceInitWithRequestDelegateStartHook(id self, SEL _cmd, NSURLRequest *request, id delegate,
+static id YTNReplaceInitWithRequestDelegateStartHook(id self, SEL _cmd, id request, id delegate,
                                                      BOOL startImmediately) {
-    id result = ((id (*)(id, SEL, NSURLRequest *, id, BOOL)) YTNOriginalInitWithRequestDelegateStart)(
+    id result = ((id (*)(id, SEL, id, id, BOOL)) YTNOriginalInitWithRequestDelegateStart)(
         self, _cmd, request, delegate, startImmediately);
     if (result && delegate && YTNIsYTNineProcess()) {
         Class delegateClass = object_getClass(delegate);
@@ -1028,13 +1086,13 @@ static id YTNReplaceInitWithRequestDelegateStartHook(id self, SEL _cmd, NSURLReq
     return result;
 }
 
-static void YTNReplaceConnectionDidFailWithError(id self, SEL _cmd, NSURLConnection *connection, NSError *error) {
+static void YTNReplaceConnectionDidFailWithError(id self, SEL _cmd, id connection, NSError *error) {
     objc_setAssociatedObject(self, kYTNFixLogKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-    ((void (*)(id, SEL, NSURLConnection *, NSError *)) YTNOriginalConnectionDidFailWithError)(self, _cmd, connection,
+    ((void (*)(id, SEL, id, NSError *)) YTNOriginalConnectionDidFailWithError)(self, _cmd, connection,
                                                                                               error);
 }
 
-static void YTNReplaceConnectionDidReceiveData(id self, SEL _cmd, NSURLConnection *connection, NSData *data) {
+static void YTNReplaceConnectionDidReceiveData(id self, SEL _cmd, id connection, NSData *data) {
     @try {
         if (YTNIsYTNineProcess() && data && [data length] > 0) {
             NSMutableData *buf = objc_getAssociatedObject(self, kYTNFixLogKey);
@@ -1047,16 +1105,16 @@ static void YTNReplaceConnectionDidReceiveData(id self, SEL _cmd, NSURLConnectio
         }
     } @catch (NSException *e) {
     }
-    ((void (*)(id, SEL, NSURLConnection *, NSData *)) YTNOriginalYTHTTPTaskConnectionDidReceiveData)(self, _cmd,
+    ((void (*)(id, SEL, id, NSData *)) YTNOriginalYTHTTPTaskConnectionDidReceiveData)(self, _cmd,
                                                                                                      connection, data);
 }
 
-static void YTNReplaceConnectionDidFinishLoading(id self, SEL _cmd, NSURLConnection *connection) {
+static void YTNReplaceConnectionDidFinishLoading(id self, SEL _cmd, id connection) {
     @try {
         if (YTNIsYTNineProcess()) {
             NSMutableData *buf = objc_getAssociatedObject(self, kYTNFixLogKey);
             if (buf && [buf length] > 0) {
-                NSURLRequest *req = [connection originalRequest];
+                id req = [connection originalRequest];
                 if (req) {
                     NSString *url = [[req URL] absoluteString];
                     if ([url rangeOfString:@"/youtubei/v1/player"].location != NSNotFound) {
@@ -1078,7 +1136,7 @@ static void YTNReplaceConnectionDidFinishLoading(id self, SEL _cmd, NSURLConnect
         }
     } @catch (NSException *e) {
     }
-    ((void (*)(id, SEL, NSURLConnection *)) YTNOriginalYTHTTPTaskConnectionDidFinishLoading)(self, _cmd, connection);
+    ((void (*)(id, SEL, id)) YTNOriginalYTHTTPTaskConnectionDidFinishLoading)(self, _cmd, connection);
 }
 
 static void YTNHookYTHTTPTaskDirect(void) {
@@ -1168,19 +1226,31 @@ static id YTNReplaceURLWithString(id self, SEL _cmd, NSString *str) {
                     vid = [[YTNLastVideoID copy] autorelease];
                 }
                 if (vid && u134 && u140) {
-                    NSString *masterPath = [NSString stringWithFormat:@"/tmp/ytn_%@_master.m3u8", vid];
-                    if (![[NSFileManager defaultManager] fileExistsAtPath:masterPath])
-                        YTNWriteHLSForVideo(vid, u134, u140);
-                    if ([[NSFileManager defaultManager] fileExistsAtPath:masterPath]) {
-                        static NSString *lastLogged = nil;
-                        @synchronized(YTNLock) {
+                    static NSString *lastLogged = nil;
+                    @synchronized(YTNLock) {
+                        if (!YTNLocalHLSEnsureServer()) {
                             if (!lastLogged || ![lastLogged isEqualToString:vid]) {
                                 [lastLogged release];
                                 lastLogged = [vid copy];
-                                YTNFixLog(@"NSURL URLWithString swap -> local HLS %@", vid);
+                                YTNFixLog(@"NSURL URLWithString: server not ready for %@", vid);
+                            }
+                        } else {
+                            if (!lastLogged || ![lastLogged isEqualToString:vid]) {
+                                [lastLogged release];
+                                lastLogged = [vid copy];
+                                YTNFixLog(@"NSURL URLWithString swap -> local HLS byte-range %@", vid);
+                            }
+                            NSString *mediaPath = YTNIsiOS10OrLater()
+                                                  ? [NSString stringWithFormat:@"/br/%@/master.m3u8", vid]
+                                                  : [NSString stringWithFormat:@"/%@/index.m3u8", vid];
+                            NSInteger port = 0;
+                            @synchronized(YTNLock) {
+                                port = YTNHTTPPort;
+                            }
+                            if (port > 0) {
+                                str = [NSString stringWithFormat:@"http://127.0.0.1:%ld%@", (long) port, mediaPath];
                             }
                         }
-                        str = [NSString stringWithFormat:@"file://%@", masterPath];
                     }
                 } else {
                     static NSTimeInterval lastNo = 0;
@@ -1256,29 +1326,33 @@ static long long YTNParseLongParam(NSString *u, NSString *param) {
     }
 }
 
-static NSData *YTNFetchBoundedRange(NSString *srcURL, unsigned long long offset, unsigned long long len) {
+static NSData *YTNFetchBoundedRange(NSString *srcURL, unsigned long long offset, unsigned long long len, NSInteger *outStatus) {
     @try {
+        if (outStatus) *outStatus = 0;
         if (!srcURL || len == 0) return nil;
         unsigned long long end = offset + len - 1;
         NSString *rangeVal = [NSString stringWithFormat:@"bytes=%llu-%llu", offset, end];
 
         NSURL *srcNSURL = [[NSURL alloc] initWithString:srcURL];
-        NSMutableURLRequest *req = [NSMutableURLRequest requestWithURL:srcNSURL
+        id req = [NSClassFromString(@"NSMutableURLRequest") requestWithURL:srcNSURL
                                                            cachePolicy:NSURLRequestReloadIgnoringLocalCacheData
-                                                       timeoutInterval:12];
+                                                       timeoutInterval:20];
         [srcNSURL release];
         [req setValue:rangeVal forHTTPHeaderField:@"Range"];
-        NSURLResponse *resp = nil;
+        id resp = nil;
         NSError *err = nil;
-        NSData *data = [NSURLConnection sendSynchronousRequest:req returningResponse:&resp error:&err];
+        NSData *data = [NSClassFromString(@"NSURLConnection") sendSynchronousRequest:req returningResponse:&resp error:&err];
         if (err) {
             YTNFixLog(@"fetchRange err off=%llu len=%llu: %@", offset, len, err);
             return nil;
         }
-        if ([resp isKindOfClass:[NSHTTPURLResponse class]]) {
-            NSInteger code = [(NSHTTPURLResponse *) resp statusCode];
+        Class httpCls = NSClassFromString(@"NSHTTPURLResponse");
+            if (httpCls && [resp isKindOfClass:httpCls]) {
+            NSInteger code = [(id)resp statusCode];
+            if (outStatus) *outStatus = code;
             if (code != 206 && code != 200) {
                 YTNFixLog(@"fetchRange status %ld off=%llu len=%llu", (long) code, offset, len);
+                if (code == 403) YTNRenewVisitorForGoogleVideo403(srcURL);
                 return nil;
             }
         }
@@ -1328,16 +1402,27 @@ typedef struct {
     YTNInitInfo aInfo;
     YTNSidx vSidx;
     YTNSidx aSidx;
+    uint64_t vInitSize;
+    uint64_t aInitSize;
     NSInteger targetDuration;
     double durationSec;
     NSMutableDictionary *segCache;
     NSData *lastAudioRefData;
     uint64_t lastAudioRefOffset;
     BOOL lastAudioRefValid;
+    NSObject *buildLock;
 }
 @end
 
 @implementation YTNHLSSession
+- (id)init {
+    self = [super init];
+    if (self) {
+        buildLock = [[NSObject alloc] init];
+        lastAudioRefValid = NO;
+    }
+    return self;
+}
 - (void)dealloc {
     [videoId release];
     [videoSrc release];
@@ -1350,6 +1435,7 @@ typedef struct {
     free(aSidx.refs);
     [segCache release];
     [lastAudioRefData release];
+    [buildLock release];
     [super dealloc];
 }
 @end
@@ -1387,6 +1473,20 @@ static BOOL YTNNextBox(const uint8_t *base, NSUInteger start, NSUInteger end, NS
     out->size = sz;
     *outOff = start;
     return YES;
+}
+
+static uint64_t YTNInitLengthFromHead(NSData *head) {
+    if (!head) return 0;
+    const uint8_t *base = (const uint8_t *) [head bytes];
+    NSUInteger len = [head length];
+    NSUInteger off = 0;
+    YTNBoxInfo box;
+    while (YTNNextBox(base, off, len, &off, &box)) {
+        if (strcmp(box.type, "sidx") == 0) return off;
+        if (box.size < box.header || off + box.size <= off) break;
+        off += (NSUInteger) box.size;
+    }
+    return 0;
 }
 
 static void YTNParseStsdEntry(const uint8_t *base, NSUInteger entryOff, NSUInteger entryEnd, const char *etype,
@@ -1513,21 +1613,26 @@ static BOOL YTNParseSidx(const uint8_t *base, NSUInteger len, YTNSidx *out) {
     return NO;
 }
 
-static NSData *YTNFetchFullRange(NSString *src, unsigned long long off, unsigned long long len) {
+static NSData *YTNFetchFullRange(NSString *src, unsigned long long off, unsigned long long len, NSInteger *outStatus) {
+    if (outStatus) *outStatus = 0;
     if (!src || len == 0) return nil;
     NSMutableData *acc = [NSMutableData dataWithCapacity:(NSUInteger) MIN(len, 1048576ULL)];
     unsigned long long done = 0;
     while (done < len) {
         unsigned long long want = len - done;
-        if (want > 524288ULL) want = 524288ULL;
-        NSData *data = YTNFetchBoundedRange(src, off + done, want);
+        if (want > 131072ULL) want = 131072ULL;
+        NSInteger st = 0;
+        NSData *data = YTNFetchBoundedRange(src, off + done, want, &st);
+        if (outStatus && st != 0) *outStatus = st;
+        if ((!data || [data length] == 0) && st == 0) {
+            [NSThread sleepForTimeInterval:0.2];
+            st = 0;
+            data = YTNFetchBoundedRange(src, off + done, want, &st);
+            if (outStatus && st != 0) *outStatus = st;
+        }
         if (!data || [data length] == 0) {
-            [NSThread sleepForTimeInterval:0.3];
-            data = YTNFetchBoundedRange(src, off + done, want);
-            if (!data || [data length] == 0) {
-                YTNFixLog(@"localHLS fetchFull failed off=%llu len=%llu done=%llu", off, len, done);
-                return nil;
-            }
+            YTNFixLog(@"localHLS fetchFull failed off=%llu len=%llu done=%llu status=%ld", off, len, done, (long) st);
+            return nil;
         }
         if ([data length] > want) data = [data subdataWithRange:NSMakeRange(0, (NSUInteger) want)];
         [acc appendData:data];
@@ -1548,7 +1653,8 @@ static NSData *YTNFetchRefBytes(YTNHLSSession *sess, BOOL isVideo, YTNSidxRef *r
                 return [[sess->lastAudioRefData retain] autorelease];
         }
     }
-    NSData *d = YTNFetchFullRange(src, ref->offset, ref->size);
+    NSInteger st = 0;
+    NSData *d = YTNFetchFullRange(src, ref->offset, ref->size, &st);
     if (d) {
         if (!isVideo) {
             @synchronized(YTNLock) {
@@ -1560,33 +1666,55 @@ static NSData *YTNFetchRefBytes(YTNHLSSession *sess, BOOL isVideo, YTNSidxRef *r
         }
         return d;
     }
-    @try {
-        YTNFixLog(@"localHLS ref fetch failed, refreshing urls vid=%@", sess->videoId);
-        YTNFetchAdaptiveAndInject(sess->videoId);
-        NSDate *deadline = [NSDate dateWithTimeIntervalSinceNow:8];
-        while ([[NSDate date] compare:deadline] == NSOrderedAscending) {
-            [NSThread sleepForTimeInterval:0.25];
-            NSString *ns = nil;
-            @synchronized(YTNLock) {
-                ns = [[(isVideo ? YTNLastVideoURL134 : YTNLastAudioURL140) copy] autorelease];
-            }
-            if (ns && ![ns isEqualToString:src]) {
+    if (st == 403 || st == 0) {
+        for (int attempt = 0; attempt < 4 && !d; attempt++) {
+            @try {
+                YTNFixLog(@"localHLS ref status=%ld attempt=%d, refreshing urls vid=%@", (long) st, attempt + 1, sess->videoId);
+                @synchronized(YTNLock) {
+                    if (YTNSelfFetchInFlight && sess->videoId && [YTNSelfFetchInFlight isEqualToString:sess->videoId]) {
+                        [YTNSelfFetchInFlight release];
+                        YTNSelfFetchInFlight = nil;
+                    }
+                }
+                YTNFetchAdaptiveAndInject(sess->videoId);
+                NSDate *deadline = [NSDate dateWithTimeIntervalSinceNow:10];
+                BOOL gotNew = NO;
+                while ([[NSDate date] compare:deadline] == NSOrderedAscending) {
+                    [NSThread sleepForTimeInterval:0.25];
+                    NSString *ns = nil;
+                    @synchronized(YTNLock) {
+                        ns = [[(isVideo ? YTNLastVideoURL134 : YTNLastAudioURL140) copy] autorelease];
+                    }
+                    if (ns && [ns length] > 0 && ![ns isEqualToString:src]) {
+                        src = ns;
+                        gotNew = YES;
+                        break;
+                    }
+                }
+                if (!gotNew) {
+                    NSString *latest = nil;
+                    @synchronized(YTNLock) {
+                        latest = [[(isVideo ? YTNLastVideoURL134 : YTNLastAudioURL140) copy] autorelease];
+                    }
+                    if (latest && [latest length] > 0) src = latest;
+                }
                 @synchronized(YTNLock) {
                     if (isVideo) {
                         [sess->videoSrc release];
-                        sess->videoSrc = [ns copy];
+                        sess->videoSrc = [src copy];
                     } else {
                         [sess->audioSrc release];
-                        sess->audioSrc = [ns copy];
+                        sess->audioSrc = [src copy];
                     }
                 }
-                src = ns;
-                break;
+                st = 0;
+                d = YTNFetchFullRange(src, ref->offset, ref->size, &st);
+                if (d) break;
+                if (st != 403 && st != 0) break;
+            } @catch (NSException *e) {
+                YTNFixLog(@"localHLS refresh exc: %@", e);
             }
         }
-        d = YTNFetchFullRange(src, ref->offset, ref->size);
-    } @catch (NSException *e) {
-        YTNFixLog(@"localHLS refresh exc: %@", e);
     }
     if (d && !isVideo) {
         @synchronized(YTNLock) {
@@ -2218,7 +2346,7 @@ static NSData *YTNBuildTSSegment(YTNHLSSession *sess, NSInteger segIdx) {
 
 static NSString *YTNPlaylistForSession(YTNHLSSession *sess) {
     NSMutableString *pl = [NSMutableString string];
-    [pl appendString:@"#EXTM3U\n#EXT-X-VERSION:3\n"];
+    [pl appendString:@"#EXTM3U\n#EXT-X-VERSION:7\n"];
     [pl appendFormat:@"#EXT-X-TARGETDURATION:%ld\n", (long) sess->targetDuration];
     [pl appendString:@"#EXT-X-MEDIA-SEQUENCE:0\n#EXT-X-PLAYLIST-TYPE:VOD\n"];
     for (NSUInteger i = 0; i < sess->vSidx.count; i++) {
@@ -2229,10 +2357,44 @@ static NSString *YTNPlaylistForSession(YTNHLSSession *sess) {
     return pl;
 }
 
+static NSString *YTNByteRangeMasterPlaylist(YTNHLSSession *sess) {
+    (void) sess;
+    return [NSString stringWithString:@"#EXTM3U\n#EXT-X-VERSION:7\n"
+                                       @"#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID=\"a\",NAME=\"Original\",DEFAULT=YES,"
+                                       @"AUTOSELECT=YES,URI=\"audio.m3u8\"\n"
+                                       @"#EXT-X-STREAM-INF:BANDWIDTH=800000,CODECS=\"avc1.4d401e,mp4a.40.2\","
+                                       @"AUDIO=\"a\"\nvideo.m3u8\n"];
+}
+
+static NSString *YTNByteRangeMediaPlaylist(YTNHLSSession *sess, BOOL isVideo) {
+    YTNSidx *sidx = isVideo ? &sess->vSidx : &sess->aSidx;
+    uint64_t initSize = isVideo ? sess->vInitSize : sess->aInitSize;
+    NSString *initName = isVideo ? @"video_init.mp4" : @"audio_init.mp4";
+    NSString *mediaName = isVideo ? @"video.mp4" : @"audio.mp4";
+    NSInteger target = 1;
+    for (NSUInteger i = 0; i < sidx->count; i++) {
+        NSInteger d = sidx->timescale ? (NSInteger) ceil((double) sidx->refs[i].duration / (double) sidx->timescale) : 1;
+        if (d > target) target = d;
+    }
+    NSMutableString *pl = [NSMutableString string];
+    [pl appendString:@"#EXTM3U\n#EXT-X-VERSION:7\n"];
+    [pl appendFormat:@"#EXT-X-TARGETDURATION:%ld\n#EXT-X-MEDIA-SEQUENCE:0\n#EXT-X-PLAYLIST-TYPE:VOD\n",
+                     (long) target];
+    [pl appendFormat:@"#EXT-X-MAP:URI=\"%@\",BYTERANGE=\"%llu@0\"\n", initName, initSize];
+    for (NSUInteger i = 0; i < sidx->count; i++) {
+        double duration = sidx->timescale ? (double) sidx->refs[i].duration / (double) sidx->timescale : 0;
+        [pl appendFormat:@"#EXTINF:%.3f,\n#EXT-X-BYTERANGE:%u@%llu\n%@\n", duration, sidx->refs[i].size,
+                         sidx->refs[i].offset, mediaName];
+    }
+    [pl appendString:@"#EXT-X-ENDLIST\n"];
+    return pl;
+}
+
 static YTNHLSSession *YTNBuildHLSSession(NSString *vid, NSString *vSrc, NSString *aSrc) {
     @try {
-        NSData *vHead = YTNFetchFullRange(vSrc, 0, 262144);
-        NSData *aHead = YTNFetchFullRange(aSrc, 0, 262144);
+        NSInteger _st = 0;
+        NSData *vHead = YTNFetchFullRange(vSrc, 0, 262144, &_st);
+        NSData *aHead = YTNFetchFullRange(aSrc, 0, 262144, &_st);
         if (!vHead || !aHead) {
             YTNFixLog(@"localHLS head fetch failed vid=%@", vid);
             return nil;
@@ -2256,6 +2418,12 @@ static YTNHLSSession *YTNBuildHLSSession(NSString *vid, NSString *vSrc, NSString
             [sess release];
             return nil;
         }
+        sess->vInitSize = YTNInitLengthFromHead(vHead);
+        sess->aInitSize = YTNInitLengthFromHead(aHead);
+        if (sess->vInitSize == 0 || sess->vInitSize > sess->vSidx.refs[0].offset)
+            sess->vInitSize = sess->vSidx.refs[0].offset;
+        if (sess->aInitSize == 0 || sess->aInitSize > sess->aSidx.refs[0].offset)
+            sess->aInitSize = sess->aSidx.refs[0].offset;
         double maxd = 0, tot = 0;
         for (NSUInteger i = 0; i < sess->vSidx.count; i++) {
             double d = (double) sess->vSidx.refs[i].duration / (double) sess->vSidx.timescale;
@@ -2278,7 +2446,6 @@ static YTNHLSSession *YTNBuildHLSSession(NSString *vid, NSString *vSrc, NSString
 }
 
 static int YTNHTTPFd = -1;
-static NSInteger YTNHTTPPort = 0;
 static NSMutableDictionary *YTNHLSSessions = nil;
 
 static BOOL YTNSendAll(int fd, const void *buf, NSUInteger len) {
@@ -2328,43 +2495,142 @@ static void YTNHandleHTTPClient(int fd) {
     NSString *path = (qm.location != NSNotFound) ? [rawPath substringToIndex:qm.location] : rawPath;
     NSArray *comps = [path componentsSeparatedByString:@"/"];
 
-    YTNHLSSession *sess = nil;
-    NSString *fname = nil;
-    if ([comps count] >= 3) {
-        NSString *vid = [comps objectAtIndex:1];
-        fname = [comps objectAtIndex:2];
-        @synchronized(YTNLock) {
-            if (YTNHLSSessions) sess = [[YTNHLSSessions objectForKey:vid] retain];
-        }
-    }
-    BOOL isHead = [method isEqualToString:@"HEAD"];
-    if (!sess || !fname) {
-        const char *r = "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
-        YTNSendAll(fd, r, strlen(r));
-        [sess release];
-        return;
-    }
     NSData *body = nil;
     const char *ctype = "application/octet-stream";
     int status = 200;
-    if ([fname isEqualToString:@"index.m3u8"]) {
-        body = [YTNPlaylistForSession(sess) dataUsingEncoding:NSUTF8StringEncoding];
-        ctype = "application/x-mpegURL";
-    } else if ([fname hasPrefix:@"seg_"] && [fname hasSuffix:@".ts"]) {
-        NSString *num = [[fname substringFromIndex:4] substringToIndex:[fname length] - 7];
-        NSInteger idx = [num integerValue];
-        body = YTNBuildTSSegment(sess, idx);
-        ctype = "video/mp2t";
-        if (!body) status = 500;
+    BOOL isHead = [method isEqualToString:@"HEAD"];
+    BOOL partial = NO;
+    unsigned long long rangeStart = 0;
+    unsigned long long rangeEnd = 0;
+    unsigned long long totalLength = 0;
+    if ([path hasPrefix:@"/ytn_"] && [path hasSuffix:@".m3u8"]) {
+        NSString *name = [path substringFromIndex:1];
+        if ([name rangeOfString:@"/"].location == NSNotFound) {
+            NSString *filePath = [NSString stringWithFormat:@"/tmp/%@", name];
+            body = [NSData dataWithContentsOfFile:filePath];
+            ctype = "application/vnd.apple.mpegurl";
+        }
+        if (!body) status = 404;
+    } else if ([comps count] >= 4 && [[comps objectAtIndex:1] isEqualToString:@"br"]) {
+        NSString *vid = [comps objectAtIndex:2];
+        NSString *fname = [comps objectAtIndex:3];
+        YTNHLSSession *sess = nil;
+        @synchronized(YTNLock) {
+            if (YTNHLSSessions) sess = [[YTNHLSSessions objectForKey:vid] retain];
+        }
+        if (!sess) {
+            status = 404;
+        } else if ([fname isEqualToString:@"master.m3u8"]) {
+            body = [YTNByteRangeMasterPlaylist(sess) dataUsingEncoding:NSUTF8StringEncoding];
+            ctype = "application/vnd.apple.mpegurl";
+        } else if ([fname isEqualToString:@"video.m3u8"] || [fname isEqualToString:@"audio.m3u8"]) {
+            BOOL isVideo = [fname hasPrefix:@"video"];
+            body = [YTNByteRangeMediaPlaylist(sess, isVideo) dataUsingEncoding:NSUTF8StringEncoding];
+            ctype = "application/vnd.apple.mpegurl";
+        } else if ([fname isEqualToString:@"video.mp4"] || [fname isEqualToString:@"audio.mp4"] ||
+                   [fname isEqualToString:@"video_init.mp4"] || [fname isEqualToString:@"audio_init.mp4"]) {
+            BOOL isVideo = [fname hasPrefix:@"video"];
+            BOOL isInit = [fname hasSuffix:@"_init.mp4"];
+            uint64_t initSize = isVideo ? sess->vInitSize : sess->aInitSize;
+            NSString *src = nil;
+            @synchronized(YTNLock) {
+                src = [[(isVideo ? sess->videoSrc : sess->audioSrc) copy] autorelease];
+            }
+            totalLength = (unsigned long long) YTNParseLongParam(src, @"clen=");
+            unsigned long long len = 0;
+            BOOL hasRange = NO;
+            for (NSString *line in lines) {
+                NSRange bytesRange = [line rangeOfString:@"bytes=" options:NSCaseInsensitiveSearch];
+                if (bytesRange.location == NSNotFound) continue;
+                NSString *spec = [line substringFromIndex:bytesRange.location + bytesRange.length];
+                NSArray *bounds = [spec componentsSeparatedByString:@"-"];
+                if ([bounds count] < 2) continue;
+                rangeStart = (unsigned long long) [[bounds objectAtIndex:0] longLongValue];
+                NSString *endString = [[bounds objectAtIndex:1]
+                    stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+                if ([endString length] > 0) {
+                    unsigned long long requestedEnd = (unsigned long long) [endString longLongValue];
+                    if (requestedEnd >= rangeStart) len = requestedEnd - rangeStart + 1;
+                }
+                hasRange = YES;
+                break;
+            }
+            if (isInit) {
+                rangeStart = 0;
+                if (len == 0 || len > initSize) len = initSize;
+            } else if (len == 0) {
+                len = 2097152ULL;
+            }
+            if (len > 8388608ULL) len = 8388608ULL;
+            if (totalLength > 0 && rangeStart < totalLength && len > totalLength - rangeStart)
+                len = totalLength - rangeStart;
+            if (!hasRange && !isInit) rangeStart = 0;
+            if (len > 0 && (totalLength == 0 || rangeStart < totalLength)) {
+                YTNSidxRef rangeRef;
+                memset(&rangeRef, 0, sizeof(rangeRef));
+                rangeRef.offset = rangeStart;
+                rangeRef.size = (uint32_t) len;
+                body = YTNFetchRefBytes(sess, isVideo, &rangeRef);
+                ctype = isVideo ? "video/mp4" : "audio/mp4";
+                if (body) {
+                    status = 206;
+                    partial = YES;
+                    rangeEnd = rangeStart + [body length] - 1;
+                } else {
+                    status = 503;
+                }
+            } else {
+                status = 404;
+            }
+        } else {
+            status = 404;
+        }
+        [sess release];
     } else {
-        status = 404;
+        YTNHLSSession *sess = nil;
+        NSString *fname = nil;
+        if ([comps count] >= 3) {
+            NSString *vid = [comps objectAtIndex:1];
+            fname = [comps objectAtIndex:2];
+            @synchronized(YTNLock) {
+                if (YTNHLSSessions) sess = [[YTNHLSSessions objectForKey:vid] retain];
+            }
+        }
+        if (!sess || !fname) {
+            status = 404;
+        } else if ([fname isEqualToString:@"index.m3u8"]) {
+            body = [YTNPlaylistForSession(sess) dataUsingEncoding:NSUTF8StringEncoding];
+            ctype = "application/vnd.apple.mpegurl";
+        } else if ([fname hasPrefix:@"seg_"] && [fname hasSuffix:@".ts"]) {
+            NSString *num = [[fname substringFromIndex:4] substringToIndex:[fname length] - 7];
+            NSInteger idx = [num integerValue];
+            body = YTNBuildTSSegment(sess, idx);
+            ctype = "video/mp2t";
+            if (!body) status = 503;
+        } else {
+            status = 404;
+        }
+        [sess release];
     }
-    [sess release];
     if (!body) body = [NSData data];
-    NSString *hdr =
-        [NSString stringWithFormat:@"HTTP/1.1 %d %@\r\nContent-Type: %s\r\nContent-Length: %lu\r\nConnection: "
-                                   @"close\r\nAccept-Ranges: none\r\nCache-Control: no-cache\r\n\r\n",
-                                   status, (status == 200 ? @"OK" : @"Error"), ctype, (unsigned long) [body length]];
+    NSString *statusText = @"OK";
+    if (status == 206) statusText = @"Partial Content";
+    else if (status == 404) statusText = @"Not Found";
+    else if (status == 503) statusText = @"Service Unavailable";
+    else if (status != 200) statusText = @"Error";
+    NSMutableString *hdr =
+        [NSMutableString stringWithFormat:@"HTTP/1.1 %d %@\r\nContent-Type: %s\r\nContent-Length: %lu\r\nConnection: "
+                                          @"close\r\nCache-Control: no-cache\r\n",
+                                          status, statusText, ctype, (unsigned long) [body length]];
+    if (partial) {
+        [hdr appendString:@"Accept-Ranges: bytes\r\n"];
+        if (totalLength > 0)
+            [hdr appendFormat:@"Content-Range: bytes %llu-%llu/%llu\r\n", rangeStart, rangeEnd, totalLength];
+    } else {
+        [hdr appendString:@"Accept-Ranges: none\r\n"];
+    }
+    if (status == 503) [hdr appendString:@"Retry-After: 1\r\n"];
+    [hdr appendString:@"\r\n"];
     NSData *hdrData = [hdr dataUsingEncoding:NSISOLatin1StringEncoding];
     if (YTNSendAll(fd, [hdrData bytes], [hdrData length]) && !isHead) {
         YTNSendAll(fd, [body bytes], [body length]);
@@ -2403,7 +2669,7 @@ static void *YTNHTTPAcceptMain(void *arg) {
     return NULL;
 }
 
-static BOOL YTNEnsureHTTPServer(void) {
+static BOOL YTNLocalHLSEnsureServer(void) {
     @synchronized(YTNLock) {
         if (YTNHTTPFd >= 0) return YES;
         signal(SIGPIPE, SIG_IGN);
@@ -2530,7 +2796,7 @@ static NSURL *YTNLocalHLSURLForCurrentVideo(void) {
             YTNFixLog(@"localHLS no cache (vid=%@)", vid);
             return nil;
         }
-        if (!YTNEnsureHTTPServer()) return nil;
+        if (!YTNLocalHLSEnsureServer()) return nil;
         YTNHLSSession *sess = nil;
         @synchronized(YTNLock) {
             sess = [[YTNHLSSessions objectForKey:vid] retain];
@@ -2557,8 +2823,11 @@ static NSURL *YTNLocalHLSURLForCurrentVideo(void) {
             [sess release];
         }
         YTNActivatePlaybackAudio();
-        NSString *urlStr = [NSString stringWithFormat:@"http://127.0.0.1:%ld/%@/index.m3u8", (long) YTNHTTPPort, vid];
-        YTNFixLog(@"localHLS url %@ for %@", urlStr, vid);
+        NSString *mediaPath = YTNIsiOS10OrLater()
+                                  ? [NSString stringWithFormat:@"/br/%@/master.m3u8", vid]
+                                  : [NSString stringWithFormat:@"/%@/index.m3u8", vid];
+        NSString *urlStr = [NSString stringWithFormat:@"http://127.0.0.1:%ld%@", (long) YTNHTTPPort, mediaPath];
+        YTNFixLog(@"localHLS %@ url %@ for %@", YTNIsiOS10OrLater() ? @"byte-range" : @"MPEG-TS", urlStr, vid);
         return [[[NSURL alloc] initWithString:urlStr] autorelease];
     } @catch (NSException *e) {
         YTNFixLog(@"localHLS url exc: %@", e);
@@ -2605,6 +2874,7 @@ static void YTNForgetLoadingRequest(AVAssetResourceLoadingRequest *r) {
 @implementation YTNResourceLoader
 - (BOOL)resourceLoader:(AVAssetResourceLoader *)resourceLoader
     shouldWaitForLoadingOfRequestedResource:(AVAssetResourceLoadingRequest *)loadingRequest {
+    (void) resourceLoader;
     @autoreleasepool {
         @try {
             if (YTNLoadingRequestCancelled(loadingRequest)) {
@@ -2671,7 +2941,8 @@ static void YTNForgetLoadingRequest(AVAssetResourceLoadingRequest *r) {
                         @try {
                             unsigned long long want = CHUNK;
                             if (want > total - served) want = total - served;
-                            NSData *data = YTNFetchBoundedRange(src, offset + served, want);
+                            NSInteger _st = 0;
+                            NSData *data = YTNFetchBoundedRange(src, offset + served, want, &_st);
                             if (!data || [data length] == 0) {
                                 failed = YES;
                                 break;
@@ -2720,6 +2991,7 @@ static void YTNForgetLoadingRequest(AVAssetResourceLoadingRequest *r) {
 }
 - (void)resourceLoader:(AVAssetResourceLoader *)resourceLoader
     didCancelLoadingRequest:(AVAssetResourceLoadingRequest *)loadingRequest {
+    (void) resourceLoader;
     @try {
         YTNMarkLoadingRequestCancelled(loadingRequest);
         YTNFixLog(@"loader didCancel host=%@", [loadingRequest.request.URL host]);
@@ -3311,7 +3583,7 @@ static void YTNInstallHooks(void) {
 
     YTNHookYTHTTPTaskDirect();
 
-    YTNFixLog(@"YTNinePlaybackFix 1.0.10 loaded (strict bundle gate + original-audio acont scoring + hybrid iOS10 "
+    YTNFixLog(@"YTNinePlaybackFix 1.0.12 loaded (strict bundle gate + original-audio acont scoring + hybrid iOS10 "
               @"byte-range HLS, MPEG-TS fallback <iOS10) (per-video cache isolation + original-audio selection) "
               @"(adaptive unlock + local HLS MPEG-TS server with AUD NALs via VISIONOS urls, loader hardening)");
     @try {

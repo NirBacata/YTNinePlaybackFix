@@ -1,7 +1,10 @@
 Package: com.nir.ytnineplaybackfix
 Name: YTNinePlaybackFix
-Version: 1.0.10
+Version: 1.0.12
 Architecture: iphoneos-arm
 Depends: mobilesubstrate, firmware (>= 6.0)
 Section: Tweaks
-Maintainer: nir <nir@localhost>
+Maintainer: NirBacata <https://github.com/NirBacata>
+Author: NirBacata <https://github.com/NirBacata>
+Homepage: https://github.com/NirBacata/YTNinePlaybackFix
+Description: Fixes YTNine playback on legacy iOS (per-video cache isolation, original audio selection, local HLS).
