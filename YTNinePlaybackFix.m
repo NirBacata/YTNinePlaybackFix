@@ -432,6 +432,14 @@ static NSString *YTNActiveVideoID(void) {
     }
 }
 
+static void YTNMarkActiveVideo(NSString *videoId) {
+    @synchronized(YTNLock) {
+        if (videoId && [videoId length] > 0) {
+            YTNLastVideoID = [[videoId copy] autorelease];
+        }
+    }
+}
+
 static int YTNScoreAudioFormat140(NSDictionary *f) {
     int score = 0;
     id atObj = [f objectForKey:@"audioTrack"];
