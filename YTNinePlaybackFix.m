@@ -181,6 +181,10 @@ static void YTNInvalidateVisitor(void) {
     YTNFixLog(@"visitor invalidated");
 }
 
+static NSString *YTNLogPath(void) {
+    return [NSTemporaryDirectory() stringByAppendingPathComponent:@"ytnine_fix.log"];
+}
+
 static void YTNFixLog(NSString *fmt, ...) {
     va_list args;
     va_start(args, fmt);
@@ -190,17 +194,27 @@ static void YTNFixLog(NSString *fmt, ...) {
     [df setDateFormat:@"HH:mm:ss"];
     NSString *ts = [df stringFromDate:[NSDate date]];
     NSString *line = [NSString stringWithFormat:@"%@ %@\n", ts, msg];
-    FILE *f = fopen([kYTNFixLogPath UTF8String], "a");
+    NSString *path = YTNLogPath();
+    FILE *f = fopen([path UTF8String], "a");
     if (f) {
         fwrite([line UTF8String], 1, [line lengthOfBytesUsingEncoding:NSUTF8StringEncoding], f);
         fclose(f);
+    }
+    // Also write to /tmp as fallback
+    FILE *f2 = fopen("/tmp/ytnine_fix.log", "a");
+    if (f2) {
+        fwrite([line UTF8String], 1, [line lengthOfBytesUsingEncoding:NSUTF8StringEncoding], f2);
+        fclose(f2);
     }
     NSLog(@"%@", msg);
 }
 
 static void YTNFixLogTruncate(void) {
-    FILE *f = fopen([kYTNFixLogPath UTF8String], "w");
+    NSString *path = YTNLogPath();
+    FILE *f = fopen([path UTF8String], "w");
     if (f) fclose(f);
+    FILE *f2 = fopen("/tmp/ytnine_fix.log", "w");
+    if (f2) fclose(f2);
 }
 
 static void YTNFinishRefresh(BOOL success) {
@@ -1269,12 +1283,13 @@ static long long YTNParseLongParam(NSString *u, NSString *param) {
 
 __attribute__((constructor))
 static void YTNConstructor(void) {
-    YTNLock = [NSObject new];
-    YTNRefreshWaiters = [NSMutableArray array];
-    YTNFixLogTruncate();
-    YTNFixLog(@"YTNinePlaybackFix v1.0.14 loaded");
-    dispatch_async(dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_DEFAULT, 0), ^{
-      [NSThread sleepForTimeInterval:0.5];
-      YTNInstallHooks();
-    });
+    @autoreleasepool {
+        if (![[[NSBundle mainBundle] bundleIdentifier] isEqualToString:kYTNBundleIdentifier]) return;
+        if (!YTNIsYTNineProcess()) return;
+        YTNLock = [[NSObject alloc] init];
+        YTNRefreshWaiters = [[NSMutableArray alloc] init];
+        YTNFixLogTruncate();
+        YTNCurrentVisitor();
+        YTNInstallHooks();
+    }
 }
