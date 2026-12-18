@@ -1,14 +1,14 @@
-# ESTADO Y NOTAS - YTNinePlaybackFix v1.0.13
+# ESTADO Y NOTAS - YTNinePlaybackFix v1.0.14
 
 ## Build y Release
-- **Source fix**: Commit `5b3e5e6` (idempotent swizzling fix) → merged to `origin/main`
-- **v1.0.12 .deb**: `/home/nir/Descargas/YTNinePlaybackFix-release/com.nir.ytnineplaybackfix_1.0.12_iphoneos-arm.deb`
+- **Source fix v1.0.14**: `/home/nir/Descargas/YTNinePlaybackFix/YTNinePlaybackFix.m` (0 comments, balanced braces)
 - **v1.0.13 .deb**: `/home/nir/Descargas/YTNinePlaybackFix-release/com.nir.ytnineplaybackfix_1.0.13_iphoneos-arm.deb`
-- **Dylib v1.0.13**: `/tmp/YTNinePlaybackFix.dylib` (277792 bytes, universal armv7+armv7s, signed `ldid -S`)
+- **v1.0.14 .deb**: `/home/nir/Descargas/YTNinePlaybackFix-release/com.nir.ytnineplaybackfix_1.0.14_iphoneos-arm.deb`
+- **Dylib v1.0.14**: `/tmp/YTNinePlaybackFix.dylib` (143888 bytes, universal armv7+armv7s, signed `ldid -S`)
 
 ## Hashes SHA256
-- v1.0.13 .deb: `f0cd6206bd4d83ba164be6c3b869b8dce5e24d781649fc7c421d5c1547c95172`
-- v1.0.13 dylib: `9898b664b12350c07b3428ec2273eaf5ec257dd6a1d427672325bdc4e404020b`
+- v1.0.14 .deb: `c99e756951fbd18d70219360d69fe3a11513a4daddef4d8b4a855b8788982ce9`
+- v1.0.14 dylib: `b0f852fb576eb985ddc5119787d8f8345048df835d40cfeb4611ec4807c65111`
 
 ## Arquitectura y firma
 - Mach-O universal: armv7 + armv7s
@@ -16,21 +16,28 @@
 - Dependencies: `CydiaSubstrate`, `libSystem.B.dylib`
 - Code signature: SÍ (ambas slices)
 
+## Cambios v1.0.14 (fix bot-wall / 0 formatos en frío)
+1. **`YTNEnsureFreshVisitorSync()`** - garantía síncrona de visitorData fresco antes de cualquier petición `/player` en arranque en frío
+2. **Auto-retry en bot-wall / 0 formatos** - en `YTNMaybeInjectLocalHLS`: si `playabilityStatus.status == "LOGIN_REQUIRED"` o razón contiene "not a bot", o `streamingData` ausente/vacío → invalida visitorData (`YTNInvalidateVisitor()`) y retorna datos originales para forzar reintento transparente
+3. **`YTNReplaceSetBody`** llama a `YTNEnsureFreshVisitorSync()` antes de normalizar la petición, asegurando visitorData válido en el primer intento
+4. **`YTNFetchAdaptiveAndInject`** usa fetch síncrono de visitorData en reintentos
+5. Headers coherentes ANDROID: `X-Goog-Visitor-Id`, `User-Agent`, `X-YouTube-Client-Name=3`, `X-YouTube-Client-Version=20.10.38`, `X-Goog-Api-Format-Version=2`
+
 ## Validación en dispositivos
-| Dispositivo | Modelo | iOS | Instalación | Estado |
-|-------------|--------|-----|-------------|--------|
-| iPhone 5c | iPhone5,4 | 10.3.4 | `dpkg -i v1.0.13` sobre v1.0.12 | ✅ OK |
-| iPad 2 | iPad2,1 | 9.3.5 | `dpkg -i v1.0.13` sobre v1.0.12 | ✅ OK |
-| iPhone 4 | iPhone3,1 | 6.1.6 | Pendiente (WiFi inestable) | ⏳ |
+| Dispositivo | Modelo | iOS | Instalación v1.0.14 | Estado |
+|-------------|--------|-----|---------------------|--------|
+| iPhone 5c | iPhone5,4 | 10.3.4 | Pendiente | ⏳ |
+| iPad 2 | iPad2,1 | 9.3.5 | Pendiente | ⏳ |
+| iPhone 4 | iPhone3,1 | 6.1.6 | Pendiente | ⏳ |
 
 ## Notas técnicas
 - Build ejecutado en iPhone 4 (toolchain completo: clang, lipo, ldid, SDK 9.3)
 - Stub `libSystem.B.dylib` generado desde `nm -u` de `.o` existentes
 - `dyld_stub_binder` stubbado para lazy binding
-- Paquete: `Version: 1.0.13`, owner `0:0`, dylib `0755`, plist `0644`
+- Paquete: `Version: 1.0.14`, owner `0:0`, dylib `0755`, plist `0644`
 - Instalación: `dpkg -i` desde `/var/tmp/` → borrado inmediato `.deb` y temporales
 - Recarga: `killall -TERM YTNine` (sin `-9`, sin cold reboot)
 
 ## Próximos pasos
-- Validar en iPhone 4 cuando WiFi sea estable
+- Instalar y validar en iPhone 5c, iPad 2, iPhone 4
 - Push tags/release en GitHub
