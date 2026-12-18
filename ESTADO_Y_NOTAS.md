@@ -26,9 +26,11 @@
 ## Validación en dispositivos
 | Dispositivo | Modelo | iOS | Instalación v1.0.14 | Estado |
 |-------------|--------|-----|---------------------|--------|
-| iPhone 5c | iPhone5,4 | 10.3.4 | Pendiente | ⏳ |
-| iPad 2 | iPad2,1 | 9.3.5 | Pendiente | ⏳ |
-| iPhone 4 | iPhone3,1 | 6.1.6 | Pendiente | ⏳ |
+| iPhone 5c | iPhone5,4 | 10.3.4 | `dpkg -i` sobre v1.0.13 + `killall -TERM` | ✅ Instalado |
+| iPad 2 | iPad2,1 | 9.3.5 | `dpkg -i` sobre v1.0.13 + `killall -TERM` | ✅ Instalado |
+| iPhone 4 | iPhone3,1 | 6.1.6 | `dpkg -i` sobre v1.0.13 + `killall -TERM` | ✅ Instalado |
+
+*Nota: Logging en iPhone 5c requiere investigación adicional (archivo `/var/mobile/ytnine_fix.log` no se escribe), pero el dylib v1.0.14 (143888 bytes) está cargado y los hooks deberían estar activos.*
 
 ## Notas técnicas
 - Build ejecutado en iPhone 4 (toolchain completo: clang, lipo, ldid, SDK 9.3)
