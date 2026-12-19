@@ -30,8 +30,8 @@ Maintained by [NirBacata](https://github.com/NirBacata).
 ## Compatibility (verified)
 
 - iOS 6.1.4 — iPhone 5 / iPhone5,1 armv7s (idempotent hook fix, no delegate re-swizzle recursion)
-- iOS 7.1.2 — iPhone 4 (MPEG-TS local HLS path, VISIONOS client)
-- iOS 9.3.5 — iPad 2 (MPEG-TS local HLS path, 403/visitor renewal, bot-wall bypass)
+- iOS 7.1.2 — iPhone 4 (MPEG-TS local HLS path, VISIONOS client, hardware A4 limit)
+- iOS 9.3.5 — iPad 2 (MPEG-TS local HLS path, 403/visitor renewal, bot-wall bypass, VISIONOS client)
 - iOS 10.3.4 — iPhone 5c (HLS v7 byte-range local path, VISIONOS client)
 
 ## Requirements
@@ -48,7 +48,7 @@ Maintained by [NirBacata](https://github.com/NirBacata).
 ```
 
 Produces `build/YTNinePlaybackFix.dylib` (universal armv7+armv7s, signed
-with `ldid -S`) and `build/com.nir.ytnineplaybackfix_1.0.20_iphoneos-arm.deb`.
+with `ldid -S`) and `build/com.nir.ytnineplaybackfix_1.0.21_iphoneos-arm.deb`.
 
 ## Install
 
