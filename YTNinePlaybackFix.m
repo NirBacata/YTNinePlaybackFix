@@ -1231,6 +1231,7 @@ static void YTNConstructor(void) {
         YTNLock = [[NSObject alloc] init];
         YTNRefreshWaiters = [[NSMutableArray alloc] init];
         YTNFixLogTruncate();
+        YTNFixLog(@"YTNinePlaybackFix v1.0.20 loaded");
         YTNCurrentVisitor();
         YTNInstallHooks();
     }

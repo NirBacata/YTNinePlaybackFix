@@ -48,7 +48,7 @@ Maintained by [NirBacata](https://github.com/NirBacata).
 ```
 
 Produces `build/YTNinePlaybackFix.dylib` (universal armv7+armv7s, signed
-with `ldid -S`) and `build/com.nir.ytnineplaybackfix_1.0.19_iphoneos-arm.deb`.
+with `ldid -S`) and `build/com.nir.ytnineplaybackfix_1.0.20_iphoneos-arm.deb`.
 
 ## Install
 
