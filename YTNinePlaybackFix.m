@@ -201,26 +201,30 @@ static NSString *YTNLogPath(void) {
 }
 
 static void YTNFixLog(NSString *fmt, ...) {
-    va_list args;
-    va_start(args, fmt);
-    NSString *msg = [[NSString alloc] initWithFormat:fmt arguments:args];
-    va_end(args);
-    NSDateFormatter *df = [[NSDateFormatter alloc] init];
-    [df setDateFormat:@"HH:mm:ss"];
-    NSString *ts = [df stringFromDate:[NSDate date]];
-    NSString *line = [NSString stringWithFormat:@"%@ %@\n", ts, msg];
-    NSString *path = YTNLogPath();
-    FILE *f = fopen([path UTF8String], "a");
-    if (f) {
-        fwrite([line UTF8String], 1, [line lengthOfBytesUsingEncoding:NSUTF8StringEncoding], f);
-        fclose(f);
+    @autoreleasepool {
+        va_list args;
+        va_start(args, fmt);
+        NSString *msg = [[NSString alloc] initWithFormat:fmt arguments:args];
+        va_end(args);
+        NSDateFormatter *df = [[NSDateFormatter alloc] init];
+        [df setDateFormat:@"HH:mm:ss"];
+        NSString *ts = [df stringFromDate:[NSDate date]];
+        NSString *line = [NSString stringWithFormat:@"%@ %@\n", ts, msg];
+        NSString *path = YTNLogPath();
+        FILE *f = fopen([path UTF8String], "a");
+        if (f) {
+            fwrite([line UTF8String], 1, [line lengthOfBytesUsingEncoding:NSUTF8StringEncoding], f);
+            fclose(f);
+        }
+        FILE *f2 = fopen("/tmp/ytnine_fix.log", "a");
+        if (f2) {
+            fwrite([line UTF8String], 1, [line lengthOfBytesUsingEncoding:NSUTF8StringEncoding], f2);
+            fclose(f2);
+        }
+        NSLog(@"%@", msg);
+        [msg release];
+        [df release];
     }
-    FILE *f2 = fopen("/tmp/ytnine_fix.log", "a");
-    if (f2) {
-        fwrite([line UTF8String], 1, [line lengthOfBytesUsingEncoding:NSUTF8StringEncoding], f2);
-        fclose(f2);
-    }
-    NSLog(@"%@", msg);
 }
 
 static void YTNFixLogTruncate(void) {
@@ -450,7 +454,8 @@ static NSString *YTNActiveVideoID(void) {
 static void YTNMarkActiveVideo(NSString *videoId) {
     @synchronized(YTNLock) {
         if (videoId && [videoId length] > 0) {
-            YTNLastVideoID = [[videoId copy] autorelease];
+            [YTNLastVideoID release];
+            YTNLastVideoID = [[videoId copy] retain];
         }
     }
 }
@@ -563,6 +568,18 @@ static NSDictionary *YTNFindFormatForItag(NSData *data, int targetItag) {
             NSDictionary *f = (NSDictionary *) item;
             id itag = f[@"itag"];
             if ([itag respondsToSelector:@selector(intValue)] && [itag intValue] == targetItag) {
+                id mt = f[@"mimeType"];
+                if (![mt isKindOfClass:[NSString class]]) continue;
+                NSString *mime = [(NSString *) mt lowercaseString];
+                BOOL codecOK = NO;
+                if (targetItag == 140) {
+                    codecOK = [mime rangeOfString:@"audio/mp4"].location != NSNotFound
+                              && [mime rangeOfString:@"mp4a"].location != NSNotFound;
+                } else {
+                    codecOK = [mime rangeOfString:@"video/mp4"].location != NSNotFound
+                              && [mime rangeOfString:@"avc1"].location != NSNotFound;
+                }
+                if (!codecOK) continue;
                 id url = f[@"url"];
                 if ([url isKindOfClass:[NSString class]] && [(NSString *) url length] > 0) {
                     if (targetItag != 140) return f;
@@ -758,7 +775,9 @@ static void YTNLocalHLSHandleClient(int fd) {
 }
 
 static void *YTNLocalHLSClientThread(void *arg) {
-    YTNLocalHLSHandleClient((int) (intptr_t) arg);
+    @autoreleasepool {
+        YTNLocalHLSHandleClient((int) (intptr_t) arg);
+    }
     return NULL;
 }
 
@@ -933,7 +952,7 @@ static NSData *YTNMaybeInjectLocalHLS(NSData *data) {
         [fake18 setObject:@"AUDIO_QUALITY_MEDIUM" forKey:@"audioQuality"];
         [fake18 setObject:@"44100" forKey:@"audioSampleRate"];
         [fake18 setObject:@2 forKey:@"audioChannels"];
-        [fake18 setObject:[NSNumber numberWithInt:(long long)(dur * 1000.0)] forKey:@"approxDurationMs"];
+        [fake18 setObject:[NSNumber numberWithLongLong:[[NSNumber numberWithDouble:dur * 1000.0] longLongValue]] forKey:@"approxDurationMs"];
         NSMutableArray *newFormats = [NSMutableArray array];
         [newFormats addObject:fake18];
         if ([formats isKindOfClass:[NSArray class]]) [newFormats addObjectsFromArray:(NSArray *) formats];
@@ -1775,7 +1794,7 @@ static void YTNConstructor(void) {
         YTNLock = [[NSObject alloc] init];
         YTNRefreshWaiters = [[NSMutableArray alloc] init];
         YTNFixLogTruncate();
-        YTNLogC("YTNinePlaybackFix 1.0.23 loaded");
+        YTNLogC("YTNinePlaybackFix 1.0.24 loaded");
         YTNCurrentVisitor();
         YTNInstallHooks();
     }

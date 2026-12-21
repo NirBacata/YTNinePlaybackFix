@@ -4,11 +4,19 @@
 
 - Proyecto: `/home/nir/Descargas/YTNinePlaybackFix`
 - Paquete: `com.nir.ytnineplaybackfix`
-- Version actual: `1.0.23`
+- Version actual: `1.0.24`
 - Target: `com.himais0giiiin.ytnine` 1.4 en iOS 7-10 (armv7/armv7s)
-- Artefacto release: `/home/nir/Descargas/YTNinePlaybackFix-release/com.nir.ytnineplaybackfix_1.0.23_iphoneos-arm.deb`
-- Dylib SHA-256: `0b8994deadac474e9c3bf4ad3b8b3f3a3643b21e7d846bc387d6726cd6a71480`
-- Deb SHA-256: `9ed43feed31331203f44e2bd2d8f916251eb2a6e8911aa57656ed23f1b94b193`
+- Artefacto release: `/home/nir/Descargas/YTNinePlaybackFix-release/com.nir.ytnineplaybackfix_1.0.24_iphoneos-arm.deb`
+- Dylib SHA-256: `6200a5b0e471643b5d7b4d97568d187f3f30887ca20550506ee35cca9149f90f`
+- Deb SHA-256: `3478142027ef2b9ce0b49cb41c211d575a183867956ef66e96c56dee56630754`
+
+## Que hace v1.0.24
+
+- v1.0.23 plus: corrige el `EXC_BAD_ACCESS (SIGSEGV)` de Thread 12 (`YTNLocalHLSClientThread`, `KERN_INVALID_ADDRESS at 0xb000000c`, pozo del allocator nano de iOS 7):
+  - `YTNMarkActiveVideo` guardaba `[[videoId copy] autorelease]` en el global `YTNLastVideoID` (puntero colgante al drenar el pool); ahora usa `[[videoId copy] retain]` con release previo.
+  - `@autoreleasepool` en `YTNLocalHLSClientThread` y en el cuerpo de `YTNFixLog` (hilos pthread sin pool filtraban cada objeto autoreleased del handler 302).
+- Filtro de hardware en `YTNFindFormatForItag`: itag 140 exige `audio/mp4`+`mp4a` (nunca opus), itag 134 exige `video/mp4`+`avc1` (nunca vp9/av01) — paridad con el filtrado de 0.4.3.
+- `approxDurationMs` del itag 18 inyectado se calcula via `[[NSNumber numberWithDouble:dur*1000.0] longLongValue]` para no generar el undef `___fixdfdi` (mantenemos el set de undefs identico al build v1.0.23 probado en carga).
 
 ## Que hace v1.0.23
 
@@ -30,25 +38,25 @@
 - Compilacion on-device en iPhone 4 (iOS 7.1.2, clang + iPhoneOS9.3.sdk). Fix critico de link: `-nostdlib -Wl,-undefined,dynamic_lookup` (NO enlazar un objeto de stubs dentro del dylib; eso hacia que `fopen`/`NSBundle`/etc. resolvieran a stubs vacios y el tweak "no cargaba"). Constructor: `__attribute__((constructor)) static void YTNConstructor(void)` con `__mod_init_func` presente.
 - Empaquetado: `ar` (debian-binary/control.tar.gz/data.tar.gz), owner 0:0, dylib 0755, plist 0644.
 
-## Validacion 2026-12-21
+## Validacion 2026-12-21 (v1.0.24)
 
 ### iPhone 4 (iOS 7.1.2, `192.168.2.7`, armv7)
-- Instalado dylib final (`0b8994de...`) y validado con `uiopen ytnine://watch?v=rJxhTlrtZZI`, pantalla desbloqueada / auto-lock "Nunca".
-- Log: `YTNinePlaybackFix 1.0.23 loaded`, VISIONOS self-fetch `http=200 playability=OK`, `ready: tracks=2`, `injected local HLS as itag 18`, `wrote local HLS master=... dur=1412.433`, server `GET ytn_rJxhTlrtZZI_master.m3u8 -> 282 bytes`, `GET ...video.m3u8 -> 178 bytes`, `GET ...audio.m3u8 -> 178 bytes`. Proceso vivo tras ~70s (sin crash). `killall -TERM YTNine` aplicado para cierre.
-- M3U8 video: `#EXT-X-VERSION:4`, `#EXT-X-TARGETDURATION:1413`, `#EXTINF:1412.433`, `#EXT-X-BYTERANGE:90848231@0`.
-- Hallazgo de conflicto (causa del SIGSEGV previo en main runloop): `TubeReplacerGoogle` y `UserAgentChanger` inyectaban en YTNine. Se restauraron pero se excluyo `com.himais0giiiin.ytnine`. Con la exclusion, el crash desaparece.
+- Instalado dylib final (`6200a5b0...`) via `dpkg -i` desde `/var/tmp/` (.deb borrado al instante).
+- Log: `YTNinePlaybackFix 1.0.24 loaded`; varias peticiones player seguidas con self-fetch VISIONOS `playability=OK`; `wrote local HLS master dur=1412.433`; `injected local HLS as itag 18`; `ready: tracks=2`; guard activo (`local HLS already prepared, skipping rewrite`); playlists servidas repetidamente (`master -> 282 B`, `video/audio -> 178 B`).
+- Proceso vivo los 75 s completos (`killall -TERM` lo encontro al final) y **cero crash reports nuevos** en `CrashReporter`.
+- M3U8 video: `#EXT-X-VERSION:4`, `#EXT-X-TARGETDURATION:1413`, `#EXTINF:1412.433`.
+- Diagnostico del crash v1.0.23 (`YTNine_2026-12-21-143617_Hola.ips`): `EXC_BAD_ACCESS (SIGSEGV)`, `KERN_INVALID_ADDRESS at 0xb000000c`, Thread 12 = `YTNLocalHLSClientThread` -> `libobjc` (objc_msgSend sobre objeto liberado). Causa: global `YTNLastVideoID` con objeto autoreleased + hilos pthread sin autorelease pool. 0.4.3 tambien usa 302 + VERSION:7 + BYTERANGE en iOS 6/7 y filtra codecs igual, por lo que el 302 no era el problema.
 
 ### iPad 2 (iOS 9.3.5, `192.168.2.4`, WiFi)
-- `.deb` instalado (`dpkg -i` desde `/var/tmp/`, .deb borrado). Dylib SHA-256 verificado (`0b8994de...`).
-- Log: tweak carga y hooks activos, pero self-fetch VISIONOS/ANDROID/SSESSION/SSESSION IOS devuelven `playability=LOGIN_REQUIRED`. Se loguea `session headers auth=NO cookie=NO authuser=NO pageid=NO` (y headers copiados al retry), fallback autenticado no supera el bot-wall de iOS 9 (reproducido con 0.4.3). Local HLS path se ejecuta en logs (`ready: tracks=2`, server GETs).
+- Sigue bloqueado por bot-wall `LOGIN_REQUIRED` de YouTube sobre TLS iOS 9 (con o sin fallback autenticado; reproducido tambien con 0.4.3).
 
 ### iPhone 5c (iOS 10.3.4)
-- No alcanzable por Wi-Fi/USB en esta pasada. Sin instalacion/validacion nueva en este cierre.
+- No alcanzable por Wi-Fi/USB en esta pasada.
 
 ## Estado de cierre
 
-- iPhone 4: VALIDADO (carga + VISIONOS playability=OK + ready: tracks=2 + duracion real + estable, sin crash, con exclusion de tweaks conflictivos).
-- iPad 2: BLOQUEADO por bot-wall LOGIN_REQUIRED de YouTube sobre TLS iOS 9 (reproducido tambien con 0.4.3). Fuera del alcance seguro de este parche minimo.
+- iPhone 4: VALIDADO sin crashes (carga + VISIONOS playability=OK + ready: tracks=2 + duracion real + 0 crash reports en 75 s).
+- iPad 2: BLOQUEADO por bot-wall de YouTube sobre TLS iOS 9 (fuera del alcance de este parche minimo).
 - iPhone 5c: PENDIENTE (sin acceso estable en esta pasada).
 
 ## Notas operativas

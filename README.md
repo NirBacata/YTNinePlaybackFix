@@ -9,12 +9,18 @@ Substrate tweak for **YTNine 1.4** (`com.himais0giiiin.ytnine`) on legacy iOS.
 - Runs a self-fetch (VISIONOS, then ANDROID) and injects a usable response back into YTNine's `dataTask` completion when YouTube returns playable formats, bypassing YTNine's own session/cookie path.
 - Builds a local split-track HLS manifest on `127.0.0.1:8888` (legacy `#EXT-X-VERSION:4` for iOS 6/7) and redirects video/audio segment routes to the original googlevideo URLs (adding `cver=1.02`), so AVPlayer can play without mpv/m4v muxing.
 
-## Release (v1.0.23)
+## Release (v1.0.24)
 
-- Version: `1.0.23`
-- Package: `com.nir.ytnineplaybackfix_1.0.23_iphoneos-arm.deb`
-- Dylib SHA-256: `0b8994deadac474e9c3bf4ad3b8b3f3a3643b21e7d846bc387d6726cd6a71480`
-- Deb SHA-256: `9ed43feed31331203f44e2bd2d8f916251eb2a6e8911aa57656ed23f1b94b193`
+- Version: `1.0.24`
+- Package: `com.nir.ytnineplaybackfix_1.0.24_iphoneos-arm.deb`
+- Dylib SHA-256: `6200a5b0e471643b5d7b4d97568d187f3f30887ca20550506ee35cca9149f90f`
+- Deb SHA-256: `3478142027ef2b9ce0b49cb41c211d575a183867956ef66e96c56dee56630754`
+
+### What changed in v1.0.24
+
+- Fixed `EXC_BAD_ACCESS (SIGSEGV)` on Thread 12 (`YTNLocalHLSClientThread`): `YTNMarkActiveVideo` stored an autoreleased copy into the static global `YTNLastVideoID` (dangling pointer after pool drain); it now retains the copy and releases the previous value.
+- Added `@autoreleasepool` to the HLS client thread and to `YTNFixLog` (both run on pthreads without a pool; leaked autoreleased objects in iOS 7's nano allocator produced poisoned pointers).
+- Hardware-codec safety in `YTNFindFormatForItag`: itag 140 requires `audio/mp4` + `mp4a` (never opus), itag 134 requires `video/mp4` + `avc1` (never vp9/av01).
 
 ## Build
 
@@ -34,17 +40,17 @@ macOS cross-compile (toolchain-dependent):
 ## Install
 
 ```sh
-dpkg -i com.nir.ytnineplaybackfix_1.0.23_iphoneos-arm.deb
+dpkg -i com.nir.ytnineplaybackfix_1.0.24_iphoneos-arm.deb
 killall -TERM YTNine
 ```
 
 On low-storage devices (iPhone 4/5c, ~42 MB free on `/`): copy the `.deb` to `/var/tmp/`, install with `dpkg -i /var/tmp/<name>.deb`, then delete the `.deb` immediately.
 
-## Validation (2026-12-21)
+## Validation (2026-12-21, v1.0.24)
 
-- iPhone 4 (iOS 7.1.2, `192.168.2.7`, VISIONOS self-fetch): `YTNinePlaybackFix 1.0.23 loaded`, VISIONOS `playability=OK` (self-fetch), `ready: tracks=2`, local master/video/audio playlists served, HLS uses real duration (`TARGETDURATION=1413`, `EXTINF:1412.433`) and real byte-length BYTERANGE for iOS 10+, the injected `itag 18` format now clones a real format (full metadata + audio fields + `approxDurationMs`), process stayed alive (no crash, `killall -TERM` after ~70s). Confirmed with screen unlocked / "Never" auto-lock.
-- iPad 2 (iOS 9.3.5, `192.168.2.4`): still blocked by YouTube bot-wall (`LOGIN_REQUIRED`) on the iOS 9 TLS stack; signed-in session-header fallback does not overcome the TLS-fingerprint gate (same as reference 0.4.3). Local HLS injection path still exercised in logs.
-- iPhone 5c (iOS 10.3.4): not reachable in this validation pass; no new install/log captured.
+- iPhone 4 (iOS 7.1.2, `192.168.2.7`): `YTNinePlaybackFix 1.0.24 loaded`, repeated VISIONOS self-fetch `playability=OK`, `wrote local HLS master dur=1412.433`, `injected local HLS as itag 18`, `ready: tracks=2` on every player request, playlists served (`master -> 282 B`, `video/audio -> 178 B`), rewrite-guard active (`local HLS already prepared, skipping rewrite`). Process stayed alive for the full 75 s run (`killall -TERM` found it), **zero new crash reports** in `CrashReporter`.
+- iPad 2 (iOS 9.3.5): still blocked by YouTube bot-wall (`LOGIN_REQUIRED`) on the iOS 9 TLS stack; signed-in session-header fallback does not overcome the TLS-fingerprint gate (same as reference 0.4.3).
+- iPhone 5c (iOS 10.3.4): not reachable in this validation pass.
 
 ## Compatibility notes
 

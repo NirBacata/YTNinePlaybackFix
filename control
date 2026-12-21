@@ -1,6 +1,6 @@
 Package: com.nir.ytnineplaybackfix
 Name: YTNinePlaybackFix
-Version: 1.0.23
+Version: 1.0.24
 Architecture: iphoneos-arm
 Depends: mobilesubstrate, firmware (>= 6.0)
 Section: Tweaks
