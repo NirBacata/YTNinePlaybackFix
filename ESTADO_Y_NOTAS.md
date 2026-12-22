@@ -4,11 +4,19 @@
 
 - Proyecto: `/home/nir/Descargas/YTNinePlaybackFix`
 - Paquete: `com.nir.ytnineplaybackfix`
-- Version actual: `1.0.24`
+- Version actual: `1.0.25`
 - Target: `com.himais0giiiin.ytnine` 1.4 en iOS 7-10 (armv7/armv7s)
-- Artefacto release: `/home/nir/Descargas/YTNinePlaybackFix-release/com.nir.ytnineplaybackfix_1.0.24_iphoneos-arm.deb`
-- Dylib SHA-256: `6200a5b0e471643b5d7b4d97568d187f3f30887ca20550506ee35cca9149f90f`
-- Deb SHA-256: `3478142027ef2b9ce0b49cb41c211d575a183867956ef66e96c56dee56630754`
+- Artefacto release: `/home/nir/Descargas/YTNinePlaybackFix-release/com.nir.ytnineplaybackfix_1.0.25_iphoneos-arm.deb`
+- Dylib SHA-256: `4425244cbd537d56f3acf4cc2fe4c323e9c85d00930dd09bf605c007872c3f6d`
+- Deb SHA-256: `9f0b553692788624a7b5f2f96542f8ad606e569ee554b0a083d427e36150516b`
+
+## Que hace v1.0.25
+
+- v1.0.24 plus: reemplaza `302 Found` en `/ytn_<id>/video` y `/ytn_<id>/audio` por proxy HTTP/S de streaming directo a googlevideo (socket/TLS propio, sin buffer completo en RAM, `@autoreleasepool` por bloque) para iOS 7.1.2 AVPlayer.
+- Reenvía `Range` del cliente y `User-Agent` compatible, fuerza `cver=1.02`; responde `200/206` copiando `Content-Type`/`Content-Length`/`Content-Range`/`Accept-Ranges: bytes`.
+- Sigue redirects `301/302/303/307/308` del upstream (observado `302` en validación).
+- Persiste URLs de stream en `/tmp/ytn_<id>_v.url`/`_a.url` para que el hilo del servidor local las lea aunque cambie el estado en memoria.
+- Mantiene A4-compatible: `video/mp4`+`avc1` (itag 134) y `audio/mp4`+`mp4a` (itag 140), sin `vp9/av01/opus`.
 
 ## Que hace v1.0.24
 
@@ -37,6 +45,15 @@
 
 - Compilacion on-device en iPhone 4 (iOS 7.1.2, clang + iPhoneOS9.3.sdk). Fix critico de link: `-nostdlib -Wl,-undefined,dynamic_lookup` (NO enlazar un objeto de stubs dentro del dylib; eso hacia que `fopen`/`NSBundle`/etc. resolvieran a stubs vacios y el tweak "no cargaba"). Constructor: `__attribute__((constructor)) static void YTNConstructor(void)` con `__mod_init_func` presente.
 - Empaquetado: `ar` (debian-binary/control.tar.gz/data.tar.gz), owner 0:0, dylib 0755, plist 0644.
+
+## Validacion 2026-12-21 (v1.0.25)
+
+### iPhone 4 (iOS 7.1.2, `192.168.2.7`, armv7)
+- Instalado dylib final (`4425244c...`) via `dpkg -i` desde `/var/tmp/` (.deb borrado al instante).
+- Log: `YTNinePlaybackFix 1.0.25 loaded`; self-fetch VISIONOS `playability=OK`; HLS local escrito (`dur=1412.433`, vlen=90848231, alen=22860439); `injected local HLS as itag 18`; `ready: tracks=2`; playlists servidas.
+- AVPlayer pidió `/ytn_<id>/video` y `/ytn_<id>/audio`; el proxy conectó por TLS a googlevideo, respondió `200` con `Content-Type`/`Content-Length` correctos (`video/mp4` ~90.8 MB, `audio/mp4` ~22.9 MB) y transfirió bytes al cliente (`proxy client closed ... bytes=...`); se observó y manejó un `302` intermedio del upstream.
+- 0 crash reports nuevos de YTNine en `CrashReporter` tras la corrida.
+- Nota: una build intermedia mostró `server file-target bytes=0` por fallo de lectura de URLs persistidas; se corrigió leyendo con `NSData`+NSString/latin1 y se revalidó.
 
 ## Validacion 2026-12-21 (v1.0.24)
 

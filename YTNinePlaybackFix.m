@@ -8,6 +8,7 @@
 #import <dispatch/dispatch.h>
 #import <errno.h>
 #import <math.h>
+#import <netdb.h>
 #import <netinet/in.h>
 #import <objc/message.h>
 #import <objc/runtime.h>
@@ -15,7 +16,10 @@
 #import <signal.h>
 #import <string.h>
 #import <sys/socket.h>
+#import <sys/time.h>
+#import <fcntl.h>
 #import <unistd.h>
+#import <Security/SecureTransport.h>
 
 static void YTNLogC(const char *fmt, ...) {
     va_list args;
@@ -628,6 +632,8 @@ static void YTNWriteHLSForVideo(NSString *videoId, NSString *url134, NSString *u
         NSString *audioPath = [NSString stringWithFormat:@"/tmp/ytn_%@_audio.m3u8", videoId];
         NSString *videoPath = [NSString stringWithFormat:@"/tmp/ytn_%@_video.m3u8", videoId];
         NSString *masterPath = [NSString stringWithFormat:@"/tmp/ytn_%@_master.m3u8", videoId];
+        [[url134 dataUsingEncoding:NSUTF8StringEncoding] writeToFile:[NSString stringWithFormat:@"/tmp/ytn_%@_v.url", videoId] atomically:YES];
+        [[url140 dataUsingEncoding:NSUTF8StringEncoding] writeToFile:[NSString stringWithFormat:@"/tmp/ytn_%@_a.url", videoId] atomically:YES];
         if ([[NSFileManager defaultManager] fileExistsAtPath:masterPath]) {
             YTNFixLog(@"local HLS already prepared for %@, skipping rewrite", videoId);
             return;
@@ -681,63 +687,496 @@ static void YTNWriteHLSForVideo(NSString *videoId, NSString *url134, NSString *u
             [audio writeToFile:audioPath atomically:YES encoding:NSUTF8StringEncoding error:nil];
             [video writeToFile:videoPath atomically:YES encoding:NSUTF8StringEncoding error:nil];
             [master writeToFile:masterPath atomically:YES encoding:NSUTF8StringEncoding error:nil];
-            YTNFixLog(@"wrote local HLS master=%@ dur=%.3f", masterPath, dur);
+            YTNFixLog(@"wrote local HLS master=%@ dur=%.3f vlen=%lld alen=%lld", masterPath, dur, clenV, clenA);
         }
     } @catch (NSException *e) {
         YTNFixLog(@"HLS write exception: %@", e);
     }
 }
 
+static OSStatus YTNGVSocketRead(SSLConnectionRef conn, void *data, size_t *len) {
+    int s = (int) (intptr_t) conn;
+    size_t got = 0;
+    while (got < *len) {
+        ssize_t r = read(s, (char *) data + got, *len - got);
+        if (r < 0) {
+            if (errno == EINTR) continue;
+            *len = got;
+            return (errno == EAGAIN || errno == EWOULDBLOCK) ? errSSLWouldBlock : errSecIO;
+        }
+        if (r == 0) break;
+        got += (size_t) r;
+    }
+    *len = got;
+    return noErr;
+}
+
+static OSStatus YTNGVSocketWrite(SSLConnectionRef conn, const void *data, size_t *len) {
+    int s = (int) (intptr_t) conn;
+    size_t sent = 0;
+    while (sent < *len) {
+        ssize_t w = write(s, (const char *) data + sent, *len - sent);
+        if (w < 0) {
+            if (errno == EINTR) continue;
+            *len = sent;
+            return (errno == EAGAIN || errno == EWOULDBLOCK) ? errSSLWouldBlock : errSecIO;
+        }
+        sent += (size_t) w;
+    }
+    *len = sent;
+    return noErr;
+}
+
+typedef struct {
+    int fd;
+    SSLContextRef ssl;
+} YTNGVConn;
+
+static long YTNGVRecv(YTNGVConn *c, void *buf, size_t len) {
+    if (c->ssl) {
+        size_t processed = 0;
+        OSStatus st = SSLRead(c->ssl, buf, len, &processed);
+        if (st == noErr) return (long) processed;
+        if (st == errSSLClosedGraceful || st == errSSLClosedAbort) return (long) processed;
+        return (processed > 0) ? (long) processed : -1;
+    }
+    return read(c->fd, buf, len);
+}
+
+static long YTNGVSendAll(YTNGVConn *c, const void *buf, size_t len) {
+    const char *p = (const char *) buf;
+    size_t sent = 0;
+    while (sent < len) {
+        long w;
+        if (c->ssl) {
+            size_t processed = 0;
+            OSStatus st = SSLWrite(c->ssl, p + sent, len - sent, &processed);
+            if (st != noErr && st != errSSLWouldBlock) return -1;
+            w = (long) processed;
+            if (w <= 0 && st != errSSLWouldBlock) return -1;
+            if (w == 0) return -1;
+        } else {
+            w = write(c->fd, p + sent, len - sent);
+            if (w <= 0) {
+                if (w < 0 && errno == EINTR) continue;
+                return -1;
+            }
+        }
+        sent += (size_t) w;
+    }
+    return (long) sent;
+}
+
+static long YTNGVSendClient(int fd, const void *buf, size_t len) {
+    const char *p = (const char *) buf;
+    size_t sent = 0;
+    while (sent < len) {
+        ssize_t w = write(fd, p + sent, len - sent);
+        if (w <= 0) {
+            if (w < 0 && errno == EINTR) continue;
+            return -1;
+        }
+        sent += (size_t) w;
+    }
+    return (long) sent;
+}
+
+static void YTNGVClose(YTNGVConn *c) {
+    if (c->ssl) {
+        SSLClose(c->ssl);
+        CFRelease(c->ssl);
+        c->ssl = NULL;
+    }
+    if (c->fd >= 0) {
+        close(c->fd);
+        c->fd = -1;
+    }
+}
+
+static int YTNGVConnect(const char *host, int port) {
+    struct hostent *he = gethostbyname(host);
+    if (!he || !he->h_addr_list[0]) return -1;
+    int s = socket(AF_INET, SOCK_STREAM, 0);
+    if (s < 0) return -1;
+    int flags = fcntl(s, F_GETFL, 0);
+    if (flags >= 0) fcntl(s, F_SETFL, flags | O_NONBLOCK);
+    struct sockaddr_in addr;
+    memset(&addr, 0, sizeof(addr));
+    addr.sin_family = AF_INET;
+    addr.sin_port = htons((uint16_t) port);
+    memcpy(&addr.sin_addr.s_addr, he->h_addr_list[0], sizeof(addr.sin_addr.s_addr));
+    int rc = connect(s, (struct sockaddr *) &addr, sizeof(addr));
+    if (rc != 0) {
+        if (errno != EINPROGRESS) {
+            close(s);
+            return -1;
+        }
+        fd_set wfds;
+        FD_ZERO(&wfds);
+        FD_SET(s, &wfds);
+        struct timeval tv;
+        tv.tv_sec = 10;
+        tv.tv_usec = 0;
+        if (select(s + 1, NULL, &wfds, NULL, &tv) != 1) {
+            close(s);
+            return -1;
+        }
+        int err = 0;
+        socklen_t elen = sizeof(err);
+        if (getsockopt(s, SOL_SOCKET, SO_ERROR, &err, &elen) != 0 || err != 0) {
+            close(s);
+            return -1;
+        }
+    }
+    if (flags >= 0) fcntl(s, F_SETFL, flags);
+    struct timeval stv;
+    stv.tv_sec = 20;
+    stv.tv_usec = 0;
+    setsockopt(s, SOL_SOCKET, SO_RCVTIMEO, &stv, sizeof(stv));
+    setsockopt(s, SOL_SOCKET, SO_SNDTIMEO, &stv, sizeof(stv));
+    return s;
+}
+
+static void YTNProxyStreamToClient(int fd, NSString *target, NSString *range) {
+    YTNGVConn gv;
+    gv.fd = -1;
+    gv.ssl = NULL;
+    long long bytes = 0;
+    long httpStatus = 0;
+    YTNFixLog(@"proxy start range=%@ hasTarget=%@", range ? range : @"none", target ? @"YES" : @"NO");
+    NSString *current = target;
+    for (int hop = 0; hop < 5 && current; hop++) {
+        @autoreleasepool {
+            NSURL *u = [NSURL URLWithString:current];
+            NSString *host = [u host];
+            NSString *pathq = [u path];
+            NSString *query = [u query];
+            NSString *scheme = [u scheme];
+            if (![host isKindOfClass:[NSString class]] || [host length] == 0) {
+                YTNFixLog(@"proxy bad url");
+                const char *bad = "HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+                YTNGVSendClient(fd, bad, strlen(bad));
+                return;
+            }
+            if (![pathq isKindOfClass:[NSString class]] || [pathq length] == 0) pathq = @"/";
+            NSMutableString *reqPath = [NSMutableString stringWithString:pathq];
+            if ([query isKindOfClass:[NSString class]] && [query length] > 0) {
+                [reqPath appendFormat:@"?%@", query];
+            }
+            BOOL isHTTPS = [scheme isEqualToString:@"https"];
+            int port = isHTTPS ? 443 : 80;
+            NSString *hostPort = host;
+            NSString *hostOnly = host;
+            NSRange colon = [host rangeOfString:@":"];
+            if (colon.location != NSNotFound && colon.location + 1 < [host length]) {
+                hostOnly = [host substringToIndex:colon.location];
+                port = [[host substringFromIndex:colon.location + 1] intValue];
+            }
+            gv.fd = YTNGVConnect([hostOnly UTF8String], port);
+            if (gv.fd < 0) {
+                YTNFixLog(@"proxy connect failed %@:%d", hostOnly, port);
+                const char *bad = "HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+                YTNGVSendClient(fd, bad, strlen(bad));
+                return;
+            }
+            if (isHTTPS) {
+                gv.ssl = SSLCreateContext(NULL, kSSLClientSide, kSSLStreamType);
+                if (!gv.ssl) {
+                    YTNGVClose(&gv);
+                    const char *bad = "HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+                    YTNGVSendClient(fd, bad, strlen(bad));
+                    return;
+                }
+                SSLSetIOFuncs(gv.ssl, &YTNGVSocketRead, &YTNGVSocketWrite);
+                SSLSetConnection(gv.ssl, (SSLConnectionRef) (intptr_t) gv.fd);
+                SSLSetPeerDomainName(gv.ssl, [hostOnly UTF8String], [hostOnly lengthOfBytesUsingEncoding:NSUTF8StringEncoding]);
+                OSStatus hs = errSSLWouldBlock;
+                for (int i = 0; i < 20 && hs == errSSLWouldBlock; i++) {
+                    hs = SSLHandshake(gv.ssl);
+                }
+                if (hs == errSSLXCertChainInvalid || hs == errSSLUnknownRootCert || hs == errSSLNoRootCert) {
+                    YTNFixLog(@"proxy tls trust failed %d, retrying unvalidated", (int) hs);
+                    SSLClose(gv.ssl);
+                    CFRelease(gv.ssl);
+                    gv.ssl = SSLCreateContext(NULL, kSSLClientSide, kSSLStreamType);
+                    if (gv.ssl) {
+                        SSLSetIOFuncs(gv.ssl, &YTNGVSocketRead, &YTNGVSocketWrite);
+                        SSLSetConnection(gv.ssl, (SSLConnectionRef) (intptr_t) gv.fd);
+                        SSLSetPeerDomainName(gv.ssl, [hostOnly UTF8String], [hostOnly lengthOfBytesUsingEncoding:NSUTF8StringEncoding]);
+                        SSLSetSessionOption(gv.ssl, kSSLSessionOptionBreakOnServerAuth, true);
+                        hs = errSSLWouldBlock;
+                        for (int i = 0; i < 20 && hs == errSSLWouldBlock; i++) {
+                            hs = SSLHandshake(gv.ssl);
+                        }
+                        if (hs == errSSLServerAuthCompleted) hs = errSSLWouldBlock;
+                        for (int i = 0; i < 20 && hs == errSSLWouldBlock; i++) {
+                            hs = SSLHandshake(gv.ssl);
+                        }
+                    }
+                }
+                if (hs != noErr || !gv.ssl) {
+                    YTNFixLog(@"proxy tls handshake failed %d", (int) hs);
+                    YTNGVClose(&gv);
+                    const char *bad = "HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+                    YTNGVSendClient(fd, bad, strlen(bad));
+                    return;
+                }
+                YTNFixLog(@"proxy tls ok %@", hostOnly);
+            }
+            NSMutableString *req = [NSMutableString string];
+            [req appendFormat:@"GET %@ HTTP/1.1\r\n", reqPath];
+            [req appendFormat:@"Host: %@\r\n", hostPort];
+            [req appendFormat:@"User-Agent: %@\r\n", kYTNVisionOSUserAgent];
+            [req appendString:@"Accept: */*\r\n"];
+            if ([range isKindOfClass:[NSString class]] && [range length] > 0) {
+                [req appendFormat:@"Range: %@\r\n", range];
+            }
+            [req appendString:@"Connection: close\r\n\r\n"];
+            NSData *reqData = [req dataUsingEncoding:NSUTF8StringEncoding];
+            if (YTNGVSendAll(&gv, [reqData bytes], [reqData length]) < 0) {
+                YTNFixLog(@"proxy send failed %@", hostOnly);
+                YTNGVClose(&gv);
+                const char *bad = "HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+                YTNGVSendClient(fd, bad, strlen(bad));
+                return;
+            }
+            char hdr[16384];
+            size_t hdrLen = 0;
+            size_t bodyStart = 0;
+            BOOL headerDone = NO;
+            while (!headerDone && hdrLen < sizeof(hdr) - 1) {
+                long r = YTNGVRecv(&gv, hdr + hdrLen, sizeof(hdr) - 1 - hdrLen);
+                if (r <= 0) break;
+                hdrLen += (size_t) r;
+                hdr[hdrLen] = '\0';
+                char *p = strstr(hdr, "\r\n\r\n");
+                if (p) {
+                    bodyStart = (size_t) (p - hdr) + 4;
+                    headerDone = YES;
+                }
+            }
+            if (!headerDone) {
+                YTNFixLog(@"proxy bad response header %@", hostOnly);
+                YTNGVClose(&gv);
+                const char *bad = "HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+                YTNGVSendClient(fd, bad, strlen(bad));
+                return;
+            }
+            hdr[bodyStart > 0 ? bodyStart - 2 : 0] = '\0';
+            char *statusLine = hdr;
+            char *sp = strchr(statusLine, ' ');
+            if (sp) httpStatus = atol(sp + 1);
+            char *ctPtr = strcasestr(hdr, "\r\nContent-Type:");
+            char *clPtr = strcasestr(hdr, "\r\nContent-Length:");
+            char *crPtr = strcasestr(hdr, "\r\nContent-Range:");
+            char *locPtr = strcasestr(hdr, "\r\nLocation:");
+            {
+                NSString *ctLog = nil;
+                if (ctPtr) {
+                    char *v = ctPtr + strlen("\r\nContent-Type:");
+                    while (*v == ' ') v++;
+                    char *e = strstr(v, "\r\n");
+                    if (e) ctLog = [[NSString alloc] initWithBytes:v length:(NSUInteger) (e - v) encoding:NSUTF8StringEncoding];
+                }
+                NSString *clLog = nil;
+                if (clPtr) {
+                    char *v = clPtr + strlen("\r\nContent-Length:");
+                    while (*v == ' ') v++;
+                    char *e = strstr(v, "\r\n");
+                    if (e) clLog = [[NSString alloc] initWithBytes:v length:(NSUInteger) (e - v) encoding:NSUTF8StringEncoding];
+                }
+                NSString *crLog = nil;
+                if (crPtr) {
+                    char *v = crPtr + strlen("\r\nContent-Range:");
+                    while (*v == ' ') v++;
+                    char *e = strstr(v, "\r\n");
+                    if (e) crLog = [[NSString alloc] initWithBytes:v length:(NSUInteger) (e - v) encoding:NSUTF8StringEncoding];
+                }
+                YTNFixLog(@"proxy resp http=%ld ct=%@ clen=%@ crange=%@", httpStatus,
+                          ctLog ? ctLog : @"?", clLog ? clLog : @"?", crLog ? crLog : @"?");
+                [ctLog release];
+                [clLog release];
+                [crLog release];
+            }
+            if ((httpStatus == 301 || httpStatus == 302 || httpStatus == 303 || httpStatus == 307 || httpStatus == 308) && locPtr) {
+                char *v = locPtr + strlen("\r\nLocation:");
+                while (*v == ' ') v++;
+                char *e = strstr(v, "\r\n");
+                if (e) {
+                    NSString *loc = [[[NSString alloc] initWithBytes:v length:(NSUInteger) (e - v) encoding:NSUTF8StringEncoding] autorelease];
+                    YTNFixLog(@"proxy redirect %ld", httpStatus);
+                    YTNGVClose(&gv);
+                    current = loc;
+                    continue;
+                }
+            }
+            NSMutableString *resp = [NSMutableString string];
+            [resp appendFormat:@"HTTP/1.1 %ld %@\r\n", httpStatus,
+                (httpStatus == 206 ? @"Partial Content" : (httpStatus == 200 ? @"OK" : @""))];
+            [resp appendString:@"Accept-Ranges: bytes\r\n"];
+            if (ctPtr) {
+                char *v = ctPtr + strlen("\r\nContent-Type:");
+                while (*v == ' ') v++;
+                char *e = strstr(v, "\r\n");
+                if (e) [resp appendFormat:@"Content-Type: %.*s\r\n", (int) (e - v), v];
+            }
+            if (crPtr) {
+                char *v = crPtr + strlen("\r\nContent-Range:");
+                while (*v == ' ') v++;
+                char *e = strstr(v, "\r\n");
+                if (e) [resp appendFormat:@"Content-Range: %.*s\r\n", (int) (e - v), v];
+            }
+            if (clPtr) {
+                char *v = clPtr + strlen("\r\nContent-Length:");
+                while (*v == ' ') v++;
+                char *e = strstr(v, "\r\n");
+                if (e) [resp appendFormat:@"Content-Length: %.*s\r\n", (int) (e - v), v];
+            }
+            [resp appendString:@"Connection: close\r\n\r\n"];
+            NSData *respData = [resp dataUsingEncoding:NSUTF8StringEncoding];
+            if (YTNGVSendClient(fd, [respData bytes], [respData length]) < 0) {
+                YTNGVClose(&gv);
+                return;
+            }
+            if (bodyStart < hdrLen) {
+                long long ahead = (long long) (hdrLen - bodyStart);
+                if (YTNGVSendClient(fd, hdr + bodyStart, (size_t) ahead) < 0) {
+                    YTNGVClose(&gv);
+                    return;
+                }
+                bytes += ahead;
+            }
+            char buf[32768];
+            BOOL clientGone = NO;
+            long long nextMark = 1048576;
+            for (;;) {
+                @autoreleasepool {
+                    long r = YTNGVRecv(&gv, buf, sizeof(buf));
+                    if (r <= 0) break;
+                    if (YTNGVSendClient(fd, buf, (size_t) r) < 0) {
+                        clientGone = YES;
+                        break;
+                    }
+                    bytes += (long long) r;
+                    if (bytes >= nextMark) {
+                        YTNFixLog(@"proxy progress %lld bytes", bytes);
+                        nextMark += 4194304;
+                    }
+                }
+            }
+            YTNGVClose(&gv);
+            if (clientGone) {
+                YTNFixLog(@"proxy client closed http=%ld bytes=%lld", httpStatus, bytes);
+            } else {
+                YTNFixLog(@"proxy done http=%ld bytes=%lld", httpStatus, bytes);
+            }
+            return;
+        }
+    }
+    const char *bad = "HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+    YTNGVSendClient(fd, bad, strlen(bad));
+}
+
 static void YTNLocalHLSHandleClient(int fd) {
     struct timeval tv;
-    tv.tv_sec = 10;
+    tv.tv_sec = 30;
     tv.tv_usec = 0;
     setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
     setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
-    char req[4096];
+    char req[8192];
     memset(req, 0, sizeof(req));
-    ssize_t n = read(fd, req, sizeof(req) - 1);
-    if (n <= 0) {
+    size_t reqLen = 0;
+    BOOL headerDone = NO;
+    while (!headerDone && reqLen < sizeof(req) - 1) {
+        ssize_t r = read(fd, req + reqLen, sizeof(req) - 1 - reqLen);
+        if (r <= 0) break;
+        reqLen += (size_t) r;
+        req[reqLen] = '\0';
+        if (strstr(req, "\r\n\r\n") || strstr(req, "\n\n")) headerDone = YES;
+    }
+    if (reqLen == 0) {
         close(fd);
         return;
     }
+    char method[16] = {0};
     char path[512] = {0};
-    if (sscanf(req, "GET %511s", path) != 1) {
+    if (sscanf(req, "%15s %511s", method, path) != 2) {
         close(fd);
         return;
+    }
+    char rangeVal[256] = {0};
+    char *rng = strcasestr(req, "\r\nRange:");
+    if (!rng) rng = strcasestr(req, "\nRange:");
+    if (rng) {
+        char *v = rng + strlen("Range:") + 1;
+        while (*v == ' ') v++;
+        char *e = strstr(v, "\r\n");
+        if (!e) e = strstr(v, "\n");
+        if (e && (size_t) (e - v) < sizeof(rangeVal) - 1) {
+            memcpy(rangeVal, v, (size_t) (e - v));
+            rangeVal[e - v] = '\0';
+        }
     }
     if (path[0] == '/') memmove(path, path + 1, strlen(path));
     if (path[0] == '\0' || strstr(path, "..")) {
         const char *bad = "HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
-        write(fd, bad, strlen(bad));
+        YTNGVSendClient(fd, bad, strlen(bad));
         close(fd);
         return;
     }
+    YTNFixLog(@"server req %@ %@ range=%@",
+              [NSString stringWithUTF8String:method],
+              [NSString stringWithUTF8String:path],
+              rangeVal[0] ? [NSString stringWithUTF8String:rangeVal] : @"none");
     NSString *route = [NSString stringWithUTF8String:path];
     NSArray *parts = [route componentsSeparatedByString:@"/"];
     if ([parts count] == 2) {
         NSString *vid = parts[0];
         NSString *kind = parts[1];
         NSString *target = nil;
-        @synchronized(YTNLock) {
-            if ([kind isEqualToString:@"video"]) target = [[YTNLastVideoURL134 copy] autorelease];
-            if ([kind isEqualToString:@"audio"]) target = [[YTNLastAudioURL140 copy] autorelease];
+        if ([vid length] > 0) {
+            NSString *fn = [kind isEqualToString:@"video"] ? @"v.url" : ([kind isEqualToString:@"audio"] ? @"a.url" : nil);
+            if (fn) {
+                NSString *p = [NSString stringWithFormat:@"/tmp/ytn_%@_%@", vid, fn];
+                NSData *fd = [NSData dataWithContentsOfFile:p];
+                if ([fd length] > 0) {
+                    NSString *f = [[[NSString alloc] initWithData:fd encoding:NSUTF8StringEncoding] autorelease];
+                    if (![f isKindOfClass:[NSString class]] || [f length] == 0) {
+                        f = [[[NSString alloc] initWithData:fd encoding:NSISOLatin1StringEncoding] autorelease];
+                    }
+                    if ([f isKindOfClass:[NSString class]] && [f length] > 0) {
+                        target = [f stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+                    }
+                }
+                YTNFixLog(@"server file-target %@ bytes=%lu", kind, (unsigned long)[fd length]);
+            }
         }
-        if (target && [vid length] > 0) {
-            NSString *activeVid = YTNActiveVideoID();
-            if (activeVid && ![activeVid isEqualToString:vid]) target = nil;
+        if (!target) {
+            @synchronized(YTNLock) {
+                if ([kind isEqualToString:@"video"]) target = [[YTNLastVideoURL134 copy] autorelease];
+                if ([kind isEqualToString:@"audio"]) target = [[YTNLastAudioURL140 copy] autorelease];
+            }
+            YTNFixLog(@"server mem-target %@=%@", kind, target ? @"set" : @"nil");
         }
         if (target) {
             if ([target rangeOfString:@"cver="].location == NSNotFound) {
                 target = [target stringByAppendingString:@"&cver=1.02"];
             }
-            YTNFixLog(@"server 302 %@ -> %lu chars", route, (unsigned long) [target length]);
-            NSMutableString *resp = [NSMutableString stringWithFormat:
-                @"HTTP/1.1 302 Found\r\nLocation: %@\r\nContent-Length: 0\r\nConnection: close\r\n\r\n", target];
-            NSData *out302 = [resp dataUsingEncoding:NSUTF8StringEncoding];
-            write(fd, [out302 bytes], [out302 length]);
+            NSString *rangeStr = rangeVal[0] ? [NSString stringWithUTF8String:rangeVal] : nil;
+            YTNProxyStreamToClient(fd, target, rangeStr);
             close(fd);
             return;
+        }
+        {
+            NSString *d134 = nil;
+            NSString *d140 = nil;
+            NSString *dvid = nil;
+            @synchronized(YTNLock) {
+                d134 = YTNLastVideoURL134 ? @"set" : @"nil";
+                d140 = YTNLastAudioURL140 ? @"set" : @"nil";
+                dvid = YTNLastVideoID ? [[YTNLastVideoID copy] autorelease] : @"nil";
+            }
+            YTNFixLog(@"server 403 no-target %@ active=%@ vid=%@ u134=%@ u140=%@", route, YTNActiveVideoID() ? @"set" : @"nil", dvid, d134, d140);
         }
     }
     if (strchr(path, '/') || !strstr(path, ".m3u8")) {
@@ -1794,7 +2233,7 @@ static void YTNConstructor(void) {
         YTNLock = [[NSObject alloc] init];
         YTNRefreshWaiters = [[NSMutableArray alloc] init];
         YTNFixLogTruncate();
-        YTNLogC("YTNinePlaybackFix 1.0.24 loaded");
+        YTNLogC("YTNinePlaybackFix 1.0.25 loaded");
         YTNCurrentVisitor();
         YTNInstallHooks();
     }
