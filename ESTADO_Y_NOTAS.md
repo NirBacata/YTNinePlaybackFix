@@ -4,11 +4,22 @@
 
 - Proyecto: `/home/nir/Descargas/YTNinePlaybackFix`
 - Paquete: `com.nir.ytnineplaybackfix`
-- Version actual: `1.0.25`
+- Version actual: `1.0.26`
 - Target: `com.himais0giiiin.ytnine` 1.4 en iOS 7-10 (armv7/armv7s)
-- Artefacto release: `/home/nir/Descargas/YTNinePlaybackFix-release/com.nir.ytnineplaybackfix_1.0.25_iphoneos-arm.deb`
-- Dylib SHA-256: `4425244cbd537d56f3acf4cc2fe4c323e9c85d00930dd09bf605c007872c3f6d`
-- Deb SHA-256: `9f0b553692788624a7b5f2f96542f8ad606e569ee554b0a083d427e36150516b`
+- Artefacto release: `/home/nir/Descargas/YTNinePlaybackFix-release/com.nir.ytnineplaybackfix_1.0.26_iphoneos-arm.deb`
+- Dylib SHA-256: `d4515245fe9b7d4de8c2b0f7ced86dd0fa938b70c2f99da0dfbc0851b7b30b7f`
+- Deb SHA-256: `dc97b29e4b85c3b5854ade5789a3669c4edaec76733807129eb1d51190a108fe`
+
+## v1.0.26 (2026-12-22)
+
+- **IOS-first fallback** para iOS < 10: en `YTNFetchAdaptiveAndInject` y `dataTask` hook, modo 4 (`IOS`) se intenta primero para quemar la unica peticion limpia en el cliente que devuelve itag 18 nativo; luego VISIONOS, ANDROID, MWEB, WEB.
+- Correccion HTTP 400 en modo 4 (`IOS`): client config valida (`iPhone14,2` + iOS 16.6 + clientVersion 20.10.4 + `experimentIds`/`experimentsToken`).
+- Clientes MWEB (modo 5) y WEB (modo 6) añadidos a la cadena de fallback.
+- Prevencion de crash en iOS < 10: si ningun cliente devuelve itag 18 nativo ni `hlsManifestUrl`, se salta la inyeccion fMP4 split-HLS para evitar `SIGSEGV` de AVPlayer.
+- 0 crashes en validacion 100s iPhone 4 (iOS 7.1.2), build universal `armv7+armv7s`, `-nostdlib -Wl,-undefined,dynamic_lookup`, `ldid -S`.
+
+## v1.0.25 (2026-12-21)
+
 
 ## Que hace v1.0.25
 

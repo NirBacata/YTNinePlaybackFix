@@ -15,13 +15,16 @@ if [ "$MODE" = "ondevice" ]; then
     mkdir -p "$BUILD_DIR"
     cd "$BUILD_DIR"
 
-    clang -target armv7-apple-ios6.0 -arch armv7 -miphoneos-version-min=6.0 -isysroot "$SDK" -O2 -fblocks -Wno-deprecated-declarations -Wno-objc-method-access -c ../../YTNinePlaybackFix.m -o YTNinePlaybackFix.armv7.o
-    clang -target armv7s-apple-ios6.0 -arch armv7s -miphoneos-version-min=6.0 -isysroot "$SDK" -O2 -fblocks -Wno-deprecated-declarations -Wno-objc-method-access -c ../../YTNinePlaybackFix.m -o YTNinePlaybackFix.armv7s.o
+    cp /var/tmp/YTNinePlaybackFix.m .
 
-    FRAMEWORKS="-framework Foundation -framework CoreFoundation -framework CFNetwork -framework UIKit -framework AVFoundation -framework CoreMedia -framework MediaPlayer -framework SystemConfiguration -framework Security"
+    clang -target armv7-apple-ios6.0 -arch armv7 -miphoneos-version-min=6.0 -isysroot "$SDK" -O2 -fblocks -Wno-deprecated-declarations -Wno-objc-method-access -c YTNinePlaybackFix.m -o YTNinePlaybackFix.armv7.o
+    clang -target armv7s-apple-ios6.0 -arch armv7s -miphoneos-version-min=6.0 -isysroot "$SDK" -O2 -fblocks -Wno-deprecated-declarations -Wno-objc-method-access -c YTNinePlaybackFix.m -o YTNinePlaybackFix.armv7s.o
 
-    clang -target armv7-apple-ios6.0 -arch armv7 -miphoneos-version-min=6.0 -dynamiclib -nostdlib -Wl,-undefined,dynamic_lookup -isysroot "$SDK" -install_name /Library/MobileSubstrate/DynamicLibraries/YTNinePlaybackFix.dylib -o YTNinePlaybackFix.armv7.dylib YTNinePlaybackFix.armv7.o $FRAMEWORKS
-    clang -target armv7s-apple-ios6.0 -arch armv7s -miphoneos-version-min=6.0 -dynamiclib -nostdlib -Wl,-undefined,dynamic_lookup -isysroot "$SDK" -install_name /Library/MobileSubstrate/DynamicLibraries/YTNinePlaybackFix.dylib -o YTNinePlaybackFix.armv7s.dylib YTNinePlaybackFix.armv7s.o $FRAMEWORKS
+    FRAMEWORKS="-framework Foundation -framework CoreFoundation -framework CFNetwork -framework UIKit -framework AVFoundation -framework CoreMedia -framework MediaPlayer -framework SystemConfiguration -framework Security -liconv -lxml2 -lz -lobjc"
+    SUBSTRATE="/Library/Frameworks/CydiaSubstrate.framework/CydiaSubstrate"
+
+    clang -target armv7-apple-ios6.0 -arch armv7 -miphoneos-version-min=6.0 -dynamiclib -nostdlib -isysroot "$SDK" -install_name /Library/MobileSubstrate/DynamicLibraries/YTNinePlaybackFix.dylib -o YTNinePlaybackFix.armv7.dylib YTNinePlaybackFix.armv7.o $SUBSTRATE $FRAMEWORKS -Wl,-undefined,dynamic_lookup
+    clang -target armv7s-apple-ios6.0 -arch armv7s -miphoneos-version-min=6.0 -dynamiclib -nostdlib -isysroot "$SDK" -install_name /Library/MobileSubstrate/DynamicLibraries/YTNinePlaybackFix.dylib -o YTNinePlaybackFix.armv7s.dylib YTNinePlaybackFix.armv7s.o $SUBSTRATE $FRAMEWORKS -Wl,-undefined,dynamic_lookup
 
     lipo -create YTNinePlaybackFix.armv7.dylib YTNinePlaybackFix.armv7s.dylib -output YTNinePlaybackFix.dylib
     ldid -S YTNinePlaybackFix.dylib
