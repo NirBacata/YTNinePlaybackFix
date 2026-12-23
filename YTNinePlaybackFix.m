@@ -131,8 +131,8 @@ static const uint16_t YTNMPEGTS_PCR_PID = 0x0100;
 
 static uint32_t YTNCRC32(const uint8_t *data, size_t len) {
     static uint32_t table[256];
-    static BOOL initialized = NO;
-    if (!initialized) {
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
         for (uint32_t i = 0; i < 256; i++) {
             uint32_t crc = i;
             for (int j = 0; j < 8; j++) {
@@ -140,8 +140,7 @@ static uint32_t YTNCRC32(const uint8_t *data, size_t len) {
             }
             table[i] = crc;
         }
-        initialized = YES;
-    }
+    });
     uint32_t crc = 0xFFFFFFFF;
     for (size_t i = 0; i < len; i++) {
         crc = table[(crc ^ data[i]) & 0xFF] ^ (crc >> 8);
@@ -267,15 +266,19 @@ static void YTNWriteAnnexBNAL(uint8_t *buf, uint16_t *len, const uint8_t *data, 
 
 static void YTNParseMP4Box(const uint8_t *data, size_t size, const char *boxType, uint8_t **outData, size_t *outSize) {
     size_t offset = 0;
-    while (offset + 8 <= size) {
+    size_t iterations = 0;
+    while (offset + 8 <= size && iterations < 1000) {
+        iterations++;
+        if (offset + 8 > size) break;
         uint32_t boxSize = (data[offset] << 24) | (data[offset+1] << 16) | (data[offset+2] << 8) | data[offset+3];
+        if (boxSize < 8 || boxSize > size) break;
         char type[5] = { data[offset+4], data[offset+5], data[offset+6], data[offset+7], '\0' };
-        if (boxSize < 8) break;
         if (strcmp(type, boxType) == 0) {
             *outData = (uint8_t *)(data + offset + 8);
             *outSize = boxSize - 8;
             return;
         }
+        if (boxSize == 0) break;
         offset += boxSize;
     }
     *outData = NULL;
@@ -285,29 +288,41 @@ static void YTNParseMP4Box(const uint8_t *data, size_t size, const char *boxType
 static void YTNParseSIDX(const uint8_t *data, size_t size, uint64_t *earliestPresentationTime, uint16_t *firstSegmentNum, uint16_t *referenceCount, uint32_t *referenceIds, uint64_t *referenceSizes, uint64_t *referenceDurations) {
     if (size < 20) return;
     size_t offset = 0;
+    if (offset >= size) return;
     uint8_t version = data[offset++];
+    if (offset + 3 > size) return;
     offset += 3;
+    if (offset + 4 > size) return;
     uint32_t referenceID = (data[offset] << 24) | (data[offset+1] << 16) | (data[offset+2] << 8) | data[offset+3];
     offset += 4;
+    if (offset + 4 > size) return;
     uint32_t timescale = (data[offset] << 24) | (data[offset+1] << 16) | (data[offset+2] << 8) | data[offset+3];
     offset += 4;
     if (version == 0) {
+        if (offset + 4 > size) return;
         *earliestPresentationTime = (data[offset] << 24) | (data[offset+1] << 16) | (data[offset+2] << 8) | data[offset+3];
         offset += 4;
+        if (offset + 2 > size) return;
         *firstSegmentNum = (data[offset] << 8) | data[offset+1];
         offset += 2;
+        if (offset + 2 > size) return;
         *referenceCount = (data[offset] << 8) | data[offset+1];
         offset += 2;
     } else {
+        if (offset + 8 > size) return;
         *earliestPresentationTime = ((uint64_t)data[offset] << 56) | ((uint64_t)data[offset+1] << 48) | ((uint64_t)data[offset+2] << 40) | ((uint64_t)data[offset+3] << 32) | ((uint64_t)data[offset+4] << 24) | ((uint64_t)data[offset+5] << 16) | ((uint64_t)data[offset+6] << 8) | data[offset+7];
         offset += 8;
+        if (offset + 2 > size) return;
         *firstSegmentNum = (data[offset] << 8) | data[offset+1];
         offset += 2;
+        if (offset + 2 > size) return;
         *referenceCount = (data[offset] << 8) | data[offset+1];
         offset += 2;
     }
+    if (offset + 2 > size) return;
     offset += 2;
     for (int i = 0; i < *referenceCount && i < 100; i++) {
+        if (offset + 12 > size) break;
         referenceIds[i] = (data[offset] << 24) | (data[offset+1] << 16) | (data[offset+2] << 8) | (data[offset+3] & 0x7F);
         referenceSizes[i] = ((uint64_t)(data[offset+3] & 0x80) << 56) | ((uint64_t)data[offset+4] << 48) | ((uint64_t)data[offset+5] << 40) | ((uint64_t)data[offset+6] << 32) | ((uint64_t)data[offset+7] << 24) | ((uint64_t)data[offset+8] << 16) | ((uint64_t)data[offset+9] << 8) | data[offset+10];
         referenceDurations[i] = (data[offset+11] << 24) | (data[offset+12] << 16) | (data[offset+13] << 8) | data[offset+14];
@@ -318,51 +333,66 @@ static void YTNParseSIDX(const uint8_t *data, size_t size, uint64_t *earliestPre
 static void YTNParseTFDT(const uint8_t *data, size_t size, uint64_t *baseMediaDecodeTime) {
     if (size < 8) return;
     size_t offset = 0;
+    if (offset >= size) return;
     uint8_t version = data[offset++];
+    if (offset + 3 > size) return;
     offset += 3;
     if (version == 1) {
+        if (offset + 8 > size) return;
         *baseMediaDecodeTime = ((uint64_t)data[offset] << 56) | ((uint64_t)data[offset+1] << 48) | ((uint64_t)data[offset+2] << 40) | ((uint64_t)data[offset+3] << 32) | ((uint64_t)data[offset+4] << 24) | ((uint64_t)data[offset+5] << 16) | ((uint64_t)data[offset+6] << 8) | data[offset+7];
     } else {
+        if (offset + 4 > size) return;
         *baseMediaDecodeTime = (data[offset] << 24) | (data[offset+1] << 16) | (data[offset+2] << 8) | data[offset+3];
     }
 }
 
 static void YTNParseTFHD(const uint8_t *data, size_t size, uint32_t *trackId, uint32_t *defaultBaseIsMoof) {
-    if (size < 4) return;
+    if (size < 8) return;
     size_t offset = 0;
+    if (offset >= size) return;
     uint8_t version = data[offset++];
+    if (offset + 3 > size) return;
     uint32_t flags = (data[offset] << 16) | (data[offset+1] << 8) | data[offset+2];
     offset += 3;
+    if (offset + 4 > size) return;
     *trackId = (data[offset] << 24) | (data[offset+1] << 16) | (data[offset+2] << 8) | data[offset+3];
     offset += 4;
     *defaultBaseIsMoof = (flags & 0x000008) ? 1 : 0;
 }
 
 static void YTNParseTRUN(const uint8_t *data, size_t size, uint32_t *sampleCount, uint32_t *sampleSize, uint32_t *sampleDuration, uint32_t *sampleFlags, uint32_t *sampleCompositionTimeOffset) {
-    if (size < 4) return;
+    if (size < 12) return;
     size_t offset = 0;
+    if (offset >= size) return;
     uint8_t version = data[offset++];
+    if (offset + 3 > size) return;
     uint32_t flags = (data[offset] << 16) | (data[offset+1] << 8) | data[offset+2];
     offset += 3;
+    if (offset + 4 > size) return;
     *sampleCount = (data[offset] << 24) | (data[offset+1] << 16) | (data[offset+2] << 8) | data[offset+3];
     offset += 4;
     if (flags & 0x000100) {
+        if (offset + 4 > size) return;
         offset += 4;
     }
     if (*sampleCount > 0) {
         if (flags & 0x000200) {
+            if (offset + 4 > size) return;
             *sampleDuration = (data[offset] << 24) | (data[offset+1] << 16) | (data[offset+2] << 8) | data[offset+3];
             offset += 4;
         }
         if (flags & 0x000400) {
+            if (offset + 4 > size) return;
             *sampleSize = (data[offset] << 24) | (data[offset+1] << 16) | (data[offset+2] << 8) | data[offset+3];
             offset += 4;
         }
         if (flags & 0x000800) {
+            if (offset + 4 > size) return;
             *sampleFlags = (data[offset] << 24) | (data[offset+1] << 16) | (data[offset+2] << 8) | data[offset+3];
             offset += 4;
         }
         if (flags & 0x001000) {
+            if (offset + 4 > size) return;
             *sampleCompositionTimeOffset = (data[offset] << 24) | (data[offset+1] << 16) | (data[offset+2] << 8) | data[offset+3];
         }
     }
@@ -2180,7 +2210,7 @@ static void YTNInstallHooks(void) {
     YTNLock = [[NSObject alloc] init];
     YTNHookedMethods = [NSMutableSet set];
     YTNFixLogTruncate();
-    YTNFixLog(@"YTNinePlaybackFix 1.0.27 loaded");
+    YTNFixLog(@"YTNinePlaybackFix 1.0.28 loaded");
     Class nsurlSession = NSClassFromString(@"NSURLSession");
     if (nsurlSession) {
         Method method = class_getInstanceMethod(nsurlSession, @selector(dataTaskWithRequest:completionHandler:));
@@ -2349,20 +2379,20 @@ static id YTNReplaceDataTaskCompletion(id self, SEL _cmd, id request,
     if (!visitor) {
         visitor = YTNEnsureFreshVisitorSync() ? YTNCurrentVisitor() : nil;
     }
-    if (!visitor) return YTNOriginalDataTaskCompletion(self, _cmd, request, handler);
+    if (!visitor || !YTNOriginalDataTaskCompletion) return YTNOriginalDataTaskCompletion ? YTNOriginalDataTaskCompletion(self, _cmd, request, handler) : nil;
     NSData *body = [request HTTPBody];
-    if (!body) return YTNOriginalDataTaskCompletion(self, _cmd, request, handler);
+    if (!body || !YTNOriginalDataTaskCompletion) return YTNOriginalDataTaskCompletion ? YTNOriginalDataTaskCompletion(self, _cmd, request, handler) : nil;
     @try {
         id j = [NSJSONSerialization JSONObjectWithData:body options:0 error:nil];
     } @catch (NSException *e) {
-        return YTNOriginalDataTaskCompletion(self, _cmd, request, handler);
+        return YTNOriginalDataTaskCompletion ? YTNOriginalDataTaskCompletion(self, _cmd, request, handler) : nil;
     }
     id j = [NSJSONSerialization JSONObjectWithData:body options:0 error:nil];
-    if (![j isKindOfClass:[NSDictionary class]]) return YTNOriginalDataTaskCompletion(self, _cmd, request, handler);
+    if (![j isKindOfClass:[NSDictionary class]] || !YTNOriginalDataTaskCompletion) return YTNOriginalDataTaskCompletion ? YTNOriginalDataTaskCompletion(self, _cmd, request, handler) : nil;
     id ctx = j[@"context"];
-    if (![ctx isKindOfClass:[NSDictionary class]]) return YTNOriginalDataTaskCompletion(self, _cmd, request, handler);
+    if (![ctx isKindOfClass:[NSDictionary class]] || !YTNOriginalDataTaskCompletion) return YTNOriginalDataTaskCompletion ? YTNOriginalDataTaskCompletion(self, _cmd, request, handler) : nil;
     id cl = ctx[@"client"];
-    if (![cl isKindOfClass:[NSDictionary class]]) return YTNOriginalDataTaskCompletion(self, _cmd, request, handler);
+    if (![cl isKindOfClass:[NSDictionary class]] || !YTNOriginalDataTaskCompletion) return YTNOriginalDataTaskCompletion ? YTNOriginalDataTaskCompletion(self, _cmd, request, handler) : nil;
     NSMutableDictionary *newBody = [j mutableCopy];
     NSMutableDictionary *newCtx = [ctx mutableCopy];
     NSMutableDictionary *newCl = [cl mutableCopy];
@@ -2370,39 +2400,43 @@ static id YTNReplaceDataTaskCompletion(id self, SEL _cmd, id request,
     [newCtx setObject:newCl forKey:@"client"];
     [newBody setObject:newCtx forKey:@"context"];
     NSData *newData = [NSJSONSerialization dataWithJSONObject:newBody options:0 error:nil];
-    if (!newData) return YTNOriginalDataTaskCompletion(self, _cmd, request, handler);
+    if (!newData || !YTNOriginalDataTaskCompletion) return YTNOriginalDataTaskCompletion ? YTNOriginalDataTaskCompletion(self, _cmd, request, handler) : nil;
     id newReq = [request mutableCopy];
     [newReq setHTTPBody:newData];
+    if (!YTNOriginalDataTaskCompletion) return nil;
     id task = YTNOriginalDataTaskCompletion(self, _cmd, newReq, ^(NSData *data, NSURLResponse *resp, NSError *err) {
-        if (!err && data && [data length] > 0) {
-            @try {
-                id j2 = [NSJSONSerialization JSONObjectWithData:data options:0 error:nil];
-                if ([j2 isKindOfClass:[NSDictionary class]]) {
-                    id ps = j2[@"playabilityStatus"];
-                    if ([ps isKindOfClass:[NSDictionary class]]) {
-                        NSString *st = ps[@"status"];
-                        if ([st isKindOfClass:[NSString class]] && ![st isEqualToString:@"OK"]) {
-                            NSString *reason = ps[@"reason"];
-                            BOOL botWall = [st isEqualToString:@"LOGIN_REQUIRED"] ||
-                                (reason && [reason rangeOfString:@"not a bot" options:NSCaseInsensitiveSearch].location != NSNotFound);
-                            if (botWall) {
-                                YTNFixLog(@"dataTask bot-wall: status=%@ reason=%@", st, reason);
-                                YTNInvalidateVisitor();
+        @autoreleasepool {
+            if (!handler) return;
+            if (!err && data && [data length] > 0) {
+                @try {
+                    id j2 = [NSJSONSerialization JSONObjectWithData:data options:0 error:nil];
+                    if ([j2 isKindOfClass:[NSDictionary class]]) {
+                        id ps = j2[@"playabilityStatus"];
+                        if ([ps isKindOfClass:[NSDictionary class]]) {
+                            NSString *st = ps[@"status"];
+                            if ([st isKindOfClass:[NSString class]] && ![st isEqualToString:@"OK"]) {
+                                NSString *reason = ps[@"reason"];
+                                BOOL botWall = [st isEqualToString:@"LOGIN_REQUIRED"] ||
+                                    (reason && [reason rangeOfString:@"not a bot" options:NSCaseInsensitiveSearch].location != NSNotFound);
+                                if (botWall) {
+                                    YTNFixLog(@"dataTask bot-wall: status=%@ reason=%@", st, reason);
+                                    YTNInvalidateVisitor();
+                                }
                             }
                         }
                     }
+                } @catch (NSException *e) {
                 }
-            } @catch (NSException *e) {
-            }
-            if (!YTNIsiOS10OrLater()) {
-                NSData *injected = YTNMaybeInjectLocalHLS(data);
-                if (injected != data) {
-                    handler(injected, resp, err);
-                    return;
+                if (!YTNIsiOS10OrLater()) {
+                    NSData *injected = YTNMaybeInjectLocalHLS(data);
+                    if (injected != data) {
+                        handler(injected, resp, err);
+                        return;
+                    }
                 }
             }
+            handler(data, resp, err);
         }
-        handler(data, resp, err);
     });
     return task;
 }
