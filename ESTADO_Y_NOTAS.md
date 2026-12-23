@@ -4,13 +4,24 @@
 
 - Proyecto: `/home/nir/Descargas/YTNinePlaybackFix`
 - Paquete: `com.nir.ytnineplaybackfix`
-- Version actual: `1.0.26`
-- Target: `com.himais0giiiin.ytnine` 1.4 en iOS 7-10 (armv7/armv7s)
-- Artefacto release: `/home/nir/Descargas/YTNinePlaybackFix-release/com.nir.ytnineplaybackfix_1.0.26_iphoneos-arm.deb`
-- Dylib SHA-256: `d4515245fe9b7d4de8c2b0f7ced86dd0fa938b70c2f99da0dfbc0851b7b30b7f`
-- Deb SHA-256: `dc97b29e4b85c3b5854ade5789a3669c4edaec76733807129eb1d51190a108fe`
+- Version actual: `1.0.27`
+- Target: `com.himais0giiiin.ytnine` 1.4 en iOS 6-10 (armv7/armv7s)
+- Artefacto release: `/home/nir/Descargas/YTNinePlaybackFix-release/com.nir.ytnineplaybackfix_1.0.27_iphoneos-arm.deb`
+- Dylib SHA-256: `be682efed9f77ff9e22f999b4110ca6076680329dbef3841e16a393ff59ccf70`
+- Deb SHA-256: `fbc41f76b235a176f42091b8204e287cd0c2cf85d000619074f4bb9662a359b2`
 
-## v1.0.26 (2026-12-22)
+## v1.0.27 (2026-12-22)
+
+- **MPEG-TS nativo para iOS 6-9**: Portado el mecanismo de conversion fMP4 -> MPEG-TS del reference `0.4.3-IOS6`. Convierte segmentos fMP4 (itag 134/140) a contenedores MPEG-TS con headers ADTS AAC y NAL units AnnexB H.264, permitiendo reproduccion nativa en AVPlayer iOS 6/7 sin crashes por fMP4.
+- **Analisis de implementaciones reference**: Reverse-engineering profundo de `0.4.3` (fMP4 byte-range) y `0.4.3-IOS6` (conversion MPEG-TS) para extraer el mecanismo de reproduccion nativa en iOS 6/7.
+- **Generacion MPEG-TS**: Implementa generacion de paquetes PAT/PMT/PES, headers ADTS AAC, conversion NAL AnnexB, y parsing de boxes fMP4 (moof/traf/tfdt/tfhd/trun/mdat).
+- **Compatibilidad iOS 10+**: Mantiene HLS byte-range fMP4 (`#EXT-X-VERSION:7` con `BYTERANGE`) para iOS 10+, cae a MPEG-TS para iOS < 10.
+- **IOS-first fallback**: Para iOS < 10, intenta cliente IOS (modo 4) primero para capturar el slot HTTP 200 limpio para itag 18 nativo progresivo.
+- **Correccion HTTP 400 en cliente IOS**: Config de cliente valida (`iPhone14,2` + iOS 16.6 + clientVersion 20.10.4 + `experimentIds`/`experimentsToken`).
+- **Clientes MWEB (modo 5) y WEB (modo 6)** añadidos al fallback.
+- **Prevencion de crash**: Salta inyeccion fMP4 split-HLS en iOS < 10 sin itag 18 nativo ni hlsManifestUrl.
+- **0 crashes** en validacion iPhone 4 (iOS 7.1.2), build universal `armv7+armv7s`, `-nostdlib -Wl,-undefined,dynamic_lookup`, `ldid -S`.
+- **Codigo limpio**: 0 comentarios fuera de strings, llaves balanceadas, build universal `armv7+armv7s`, `-nostdlib -Wl,-undefined,dynamic_lookup`, firmado `ldid -S`.
 
 - **IOS-first fallback** para iOS < 10: en `YTNFetchAdaptiveAndInject` y `dataTask` hook, modo 4 (`IOS`) se intenta primero para quemar la unica peticion limpia en el cliente que devuelve itag 18 nativo; luego VISIONOS, ANDROID, MWEB, WEB.
 - Correccion HTTP 400 en modo 4 (`IOS`): client config valida (`iPhone14,2` + iOS 16.6 + clientVersion 20.10.4 + `experimentIds`/`experimentsToken`).

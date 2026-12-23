@@ -9,14 +9,25 @@ Substrate tweak for **YTNine 1.4** (`com.himais0giiiin.ytnine`) on legacy iOS.
 - Runs a self-fetch (VISIONOS, then ANDROID) and injects a usable response back into YTNine's `dataTask` completion when YouTube returns playable formats, bypassing YTNine's own session/cookie path.
 - Builds a local split-track HLS manifest on `127.0.0.1:8888` (legacy `#EXT-X-VERSION:4` for iOS 6/7) and redirects video/audio segment routes to the original googlevideo URLs (adding `cver=1.02`), so AVPlayer can play without mpv/m4v muxing.
 
+## Release (v1.0.27)
+
+- Version: `1.0.27`
+- Package: `com.nir.ytnineplaybackfix_1.0.27_iphoneos-arm.deb`
+- Dylib SHA-256: `be682efed9f77ff9e22f999b4110ca6076680329dbef3841e16a393ff59ccf70`
+- Deb SHA-256: `fbc41f76b235a176f42091b8204e287cd0c2cf85d000619074f4bb9662a359b2`
+
+**Key changes in v1.0.27:**
+- **Native MPEG-TS HLS for iOS 6-9**: Ported the MPEG-TS segment conversion mechanism from the reference `0.4.3-IOS6` implementation. Converts fMP4 segments (itag 134/140) to MPEG-TS containers with ADTS audio headers and AnnexB H.264 NAL units, enabling native AVPlayer playback on iOS 6/7 without fMP4 crashes.
+- **Reference implementation analysis**: Deep reverse-engineered `YTNinePlaybackFix_0.4.3` (fMP4 byte-range) and `YTNinePlaybackFix_0.4.3-IOS6` (MPEG-TS conversion) to extract the native playback mechanism for iOS 6/7.
+- **MPEG-TS generation**: Implements PAT/PMT/PES packet generation, ADTS AAC headers, AnnexB NAL conversion, and fMP4 box parsing (moof/traf/tfdt/tfhd/trun/mdat).
+- **iOS 10+ compatibility**: Retains fMP4 byte-range HLS (`#EXT-X-VERSION:7` with `BYTERANGE`) for iOS 10+, falls back to MPEG-TS for iOS < 10.
+- **IOS-first fallback**: For iOS < 10, tries IOS client (mode 4) first to catch the clean HTTP 200 slot for native itag 18 progressive MP4.
+- **HTTP 400 fix for IOS client**: Valid client config (iPhone14,2 + iOS 16.6 + clientVersion 20.10.4 + experimentIds/experimentsToken).
+- **MWEB (mode 5) and WEB (mode 6)** fallback clients added.
+- **Crash prevention**: Skips fMP4 split-HLS injection on iOS < 10 when no native itag 18 or hlsManifestUrl.
+- **Clean code**: 0 comments outside strings, balanced braces, universal `armv7+armv7s`, `-nostdlib -Wl,-undefined,dynamic_lookup`, `ldid -S` signed.
+
 ## Release (v1.0.26)
-
-- Version: `1.0.26`
-- Package: `com.nir.ytnineplaybackfix_1.0.26_iphoneos-arm.deb`
-- Dylib SHA-256: `d4515245fe9b7d4de8c2b0f7ced86dd0fa938b70c2f99da0dfbc0851b7b30b7f`
-- Deb SHA-256: `dc97b29e4b85c3b5854ade5789a3669c4edaec76733807129eb1d51190a108fe`
-
-## Release (v1.0.25)
 
 - Version: `1.0.25`
 - Package: `com.nir.ytnineplaybackfix_1.0.25_iphoneos-arm.deb`
